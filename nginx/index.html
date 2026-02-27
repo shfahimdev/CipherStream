@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>CipherStream Demo</title>
+    <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+    <style>
+        body { background: #111; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
+        video { width: 860px; border-radius: 8px; }
+    </style>
+</head>
+<body>
+    <video id="player" controls></video>
+    <script>
+        async function startPlayer() {
+            // Fetch a token first
+            const res = await fetch('http://100.127.209.5:3000/token');
+            const { token } = await res.json();
+
+            var video = document.getElementById('player');
+            var hls = new Hls({
+                xhrSetup: function(xhr, url) {
+                    // Intercept key requests and append token
+                    if (url.includes('/key')) {
+                        xhr.open('GET', url + '?token=' + token, true);
+                    }
+                }
+            });
+
+            hls.loadSource('/videos/sample/index.m3u8');
+            hls.attachMedia(video);
+        }
+
+        startPlayer();
+    </script>
+</body>
+</html>

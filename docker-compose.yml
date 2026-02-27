@@ -1,0 +1,19 @@
+services:
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx/conf/default.conf:/etc/nginx/conf.d/default.conf
+      - ./nginx/index.html:/usr/share/nginx/html/index.html
+      - ./videos:/usr/share/nginx/videos
+
+  keyserver:
+    image: node:20-alpine
+    working_dir: /app
+    volumes:
+      - ./keyserver:/app
+      - ./videos:/videos
+    ports:
+      - "3000:3000"
+    command: node server.js
