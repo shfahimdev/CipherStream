@@ -19,13 +19,11 @@
             var video = document.getElementById('player');
             var hls = new Hls({
                 xhrSetup: function(xhr, url) {
-                    // Intercept key requests and append token
                     if (url.includes('/key')) {
-                        xhr.open('GET', url + '?token=' + token, true);
+                       xhr.setRequestHeader('Authorization', 'Bearer ' + token);
                     }
                 }
-            });
-
+	    }); 
             hls.loadSource('/videos/sample/index.m3u8');
             hls.attachMedia(video);
         }

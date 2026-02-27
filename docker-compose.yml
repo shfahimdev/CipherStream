@@ -16,4 +16,6 @@ services:
       - ./videos:/videos
     ports:
       - "3000:3000"
+    environment:
+      - JWT_SECRET="amar12345tomar56789shobarmile@#$%^tarpore<>?/;'::"
     command: node server.js

@@ -3,7 +3,7 @@ const jwt = require('jsonwebtoken');
 const fs = require('fs');
 
 const app = express();
-const SECRET = 'cipherstream-dev-secret';
+const SECRET = process.env.JWT_SECRET;
 const AES_KEY_PATH = '/videos/sample/enc.key';
 
 // CORS
@@ -21,7 +21,9 @@ app.get('/token', (req, res) => {
 
 // Key endpoint
 app.get('/key', (req, res) => {
-    const token = req.query.token;
+    console.log('KEY REQUEST | token:', req.query.token || 'none', '| auth header:', req.headers['authorization'] || 'none');
+    const authHeader = req.headers['authorization'];
+    const token = authHeader && authHeader.split(' ')[1];
 
     if (!token) {
         return res.status(403).json({ error: 'No token provided' });
