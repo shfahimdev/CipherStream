@@ -4,31 +4,94 @@
     <title>CipherStream Demo</title>
     <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
     <style>
-        body { background: #111; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { background: #111; color: #eee; font-family: sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; gap: 20px; }
+        #login { display: flex; flex-direction: column; gap: 12px; width: 320px; }
+        #login h2 { font-size: 1.2rem; color: #aaa; text-align: center; }
+        #login input { padding: 10px 14px; border-radius: 6px; border: 1px solid #333; background: #1e1e1e; color: #eee; font-size: 1rem; }
+        #login input:focus { outline: none; border-color: #555; }
+        #login button { padding: 10px; border-radius: 6px; border: none; background: #e50914; color: white; font-size: 1rem; cursor: pointer; }
+        #login button:hover { background: #c40812; }
+        #error { color: #e50914; font-size: 0.9rem; text-align: center; min-height: 1.2em; }
+        #player-wrap { display: none; flex-direction: column; align-items: center; gap: 12px; }
         video { width: 860px; border-radius: 8px; }
+        #user-info { color: #aaa; font-size: 0.85rem; }
     </style>
 </head>
 <body>
-    <video id="player" controls></video>
-    <script>
-        async function startPlayer() {
-            // Fetch a token first
-            const res = await fetch('http://100.127.209.5:3000/token');
-            const { token } = await res.json();
 
-            var video = document.getElementById('player');
-            var hls = new Hls({
+    <div id="login">
+        <h2>CipherStream</h2>
+        <input id="username" type="text" placeholder="Username" autocomplete="username" />
+        <input id="password" type="password" placeholder="Password" autocomplete="current-password" />
+        <button onclick="login()">Sign In</button>
+        <div id="error"></div>
+    </div>
+
+    <div id="player-wrap">
+        <div id="user-info"></div>
+        <video id="player" controls></video>
+    </div>
+
+    <script>
+        const KEY_SERVER = 'http://100.127.209.5:3000';
+        let authToken = null;
+
+        async function login() {
+            const username = document.getElementById('username').value.trim();
+            const password = document.getElementById('password').value;
+            const errorEl = document.getElementById('error');
+            errorEl.textContent = '';
+
+            if (!username || !password) {
+                errorEl.textContent = 'Please enter username and password.';
+                return;
+            }
+
+            try {
+                const res = await fetch(`${KEY_SERVER}/login`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ username, password })
+                });
+
+                const data = await res.json();
+
+                if (!res.ok) {
+                    errorEl.textContent = data.error || 'Login failed.';
+                    return;
+                }
+
+                authToken = data.token;
+                startPlayer(username);
+
+            } catch (err) {
+                errorEl.textContent = 'Could not reach key server.';
+            }
+        }
+
+        function startPlayer(username) {
+            document.getElementById('login').style.display = 'none';
+            const wrap = document.getElementById('player-wrap');
+            wrap.style.display = 'flex';
+            document.getElementById('user-info').textContent = `Signed in as: ${username}`;
+
+            const video = document.getElementById('player');
+            const hls = new Hls({
                 xhrSetup: function(xhr, url) {
                     if (url.includes('/key')) {
-                       xhr.setRequestHeader('Authorization', 'Bearer ' + token);
+                        xhr.setRequestHeader('Authorization', 'Bearer ' + authToken);
                     }
                 }
-	    }); 
+            });
             hls.loadSource('/videos/sample/index.m3u8');
             hls.attachMedia(video);
         }
 
-        startPlayer();
+        // Allow Enter key to submit
+        document.addEventListener('keydown', e => {
+            if (e.key === 'Enter') login();
+        });
     </script>
 </body>
 </html>
