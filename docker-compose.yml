@@ -7,6 +7,8 @@ services:
       - ./nginx/conf/default.conf:/etc/nginx/conf.d/default.conf
       - ./nginx/index.html:/usr/share/nginx/html/index.html
       - ./videos:/usr/share/nginx/videos
+    depends_on:
+      - keyserver
 
   keyserver:
     image: node:20-alpine
@@ -18,7 +20,10 @@ services:
       - "3000:3000"
     environment:
       - JWT_SECRET="amar12345tomar56789shobarmile@#$%^tarpore<>?/;'::"
+      - URL_SIGNING_SECRET="cipherstream-url-signing-secret-change-before-production"
       - REDIS_URL=redis://host.docker.internal:6379/1
+      - SEGMENT_BASE_URL=http://100.127.209.5:8080/videos/sample
+      - KEY_SERVER_URL=http://100.127.209.5:3000
     command: sh -c "npm install && node server.js"
     extra_hosts:
       - "host.docker.internal:host-gateway"

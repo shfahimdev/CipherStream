@@ -84,7 +84,6 @@
                 });
 
                 if (!res.ok) {
-                    // Session killed server-side (concurrent login or expiry)
                     console.warn('Session ended — refresh rejected.');
                     clearInterval(refreshTimer);
                     document.getElementById('session-info').textContent = 'Session ended. Please reload.';
@@ -110,14 +109,18 @@
             wrap.style.display = 'flex';
 
             const video = document.getElementById('player');
+
             const hls = new Hls({
                 xhrSetup: function(xhr, url) {
-                    if (url.includes('/key')) {
+                    // Send auth token on manifest and key requests
+                    if (url.includes(KEY_SERVER)) {
                         xhr.setRequestHeader('Authorization', 'Bearer ' + authToken);
                     }
                 }
             });
-            hls.loadSource('/videos/sample/index.m3u8');
+
+            // Load manifest from key server (authenticated, returns signed m3u8)
+            hls.loadSource(`${KEY_SERVER}/manifest`);
             hls.attachMedia(video);
         }
 
