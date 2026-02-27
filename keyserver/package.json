@@ -1,12 +1,11 @@
 {
   "name": "cipherstream-keyserver",
   "version": "1.0.0",
+  "description": "CipherStream key server",
   "main": "server.js",
-  "scripts": {
-    "start": "node server.js"
-  },
   "dependencies": {
-    "express": "^4.18.0",
-    "jsonwebtoken": "^9.0.0"
+    "express": "^4.18.2",
+    "jsonwebtoken": "^9.0.2",
+    "ioredis": "^5.3.2"
   }
 }

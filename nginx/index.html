@@ -15,7 +15,7 @@
         #error { color: #e50914; font-size: 0.9rem; text-align: center; min-height: 1.2em; }
         #player-wrap { display: none; flex-direction: column; align-items: center; gap: 12px; }
         video { width: 860px; border-radius: 8px; }
-        #user-info { color: #aaa; font-size: 0.85rem; }
+        #session-info { color: #555; font-size: 0.8rem; }
     </style>
 </head>
 <body>
@@ -29,13 +29,16 @@
     </div>
 
     <div id="player-wrap">
-        <div id="user-info"></div>
         <video id="player" controls></video>
+        <div id="session-info"></div>
     </div>
 
     <script>
         const KEY_SERVER = 'http://100.127.209.5:3000';
+        const REFRESH_INTERVAL_MS = 25000; // refresh every 25s (token lives 30s)
+
         let authToken = null;
+        let refreshTimer = null;
 
         async function login() {
             const username = document.getElementById('username').value.trim();
@@ -64,17 +67,47 @@
 
                 authToken = data.token;
                 startPlayer(username);
+                scheduleRefresh();
 
             } catch (err) {
                 errorEl.textContent = 'Could not reach key server.';
             }
         }
 
+        async function refreshToken() {
+            if (!authToken) return;
+
+            try {
+                const res = await fetch(`${KEY_SERVER}/refresh`, {
+                    method: 'POST',
+                    headers: { 'Authorization': 'Bearer ' + authToken }
+                });
+
+                if (!res.ok) {
+                    // Session killed server-side (concurrent login or expiry)
+                    console.warn('Session ended — refresh rejected.');
+                    clearInterval(refreshTimer);
+                    document.getElementById('session-info').textContent = 'Session ended. Please reload.';
+                    return;
+                }
+
+                const data = await res.json();
+                authToken = data.token;
+                document.getElementById('session-info').textContent = `Token refreshed at ${new Date().toLocaleTimeString()}`;
+
+            } catch (err) {
+                console.warn('Refresh failed:', err.message);
+            }
+        }
+
+        function scheduleRefresh() {
+            refreshTimer = setInterval(refreshToken, REFRESH_INTERVAL_MS);
+        }
+
         function startPlayer(username) {
             document.getElementById('login').style.display = 'none';
             const wrap = document.getElementById('player-wrap');
             wrap.style.display = 'flex';
-            document.getElementById('user-info').textContent = `Signed in as: ${username}`;
 
             const video = document.getElementById('player');
             const hls = new Hls({
@@ -88,7 +121,6 @@
             hls.attachMedia(video);
         }
 
-        // Allow Enter key to submit
         document.addEventListener('keydown', e => {
             if (e.key === 'Enter') login();
         });
