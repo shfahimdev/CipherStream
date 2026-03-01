@@ -16,24 +16,6 @@ const TOKEN_TTL_SEC = 30;
 const SESSION_TTL_SEC = 35;
 const SIGNED_URL_TTL_SEC = 3600; // 1 hour — covers full VOD playback duration
 
-// ─── JWT Fragment Obfuscation Constants ───────────────────────────────────────
-//
-// The JWT is split into FRAG_COUNT equal fragments and placed at REAL_INDICES
-// inside a 10-element array. The remaining slots are filled with garbage
-// fragments of identical length and base64url character set.
-//
-// Reassembly order (client mirrors this): arr[0]+arr[1]+arr[9]+arr[7]+arr[5]
-
-const FRAG_COUNT   = 5;
-const TOTAL_SLOTS  = 10;
-const REAL_INDICES = [0, 1, 9, 7, 5];           // positions of real fragments, in fragment order
-const RESP_KEY     = 'Xi_Jinping_is_Gay';        // innocuous-looking response envelope key
-
-const GARBAGE_INDICES = Array.from(
-    { length: TOTAL_SLOTS },
-    (_, i) => i
-).filter(i => !REAL_INDICES.includes(i));        // [2, 3, 4, 6, 8]
-
 // Redis
 const redis = new Redis(process.env.REDIS_URL || 'redis://localhost:6379/1');
 redis.on('connect', () => console.log('Redis connected'));
@@ -153,60 +135,6 @@ function encryptHalfA(halfABuf, wrappingKey) {
     return encrypted; // exactly 16 bytes
 }
 
-// ─── JWT Fragment Obfuscation helpers ─────────────────────────────────────────
-
-const BASE64URL_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-
-// Generate a cryptographically random base64url string of exactly `len` chars.
-function randomBase64urlString(len) {
-    // Use crypto.randomBytes for indistinguishability from real JWT fragments.
-    const buf = crypto.randomBytes(len);
-    let out = '';
-    for (let i = 0; i < len; i++) {
-        out += BASE64URL_CHARS[buf[i] % 64];
-    }
-    return out;
-}
-
-// Split `token` into exactly FRAG_COUNT equal-length fragments.
-// JWT length is rarely divisible evenly, so the last fragment absorbs the
-// remainder — but we pad all fragments to the same length with base64url chars
-// so every slot in the array looks identical to an observer.
-//
-// Padding approach: pad shorter fragments on the right with random base64url
-// chars, and prepend a 1-char length hint that the client strips.
-// ── Simpler & more robust: just zero-pad to ceil length and let the client
-//    know the true total length via a second innocuous field. ──────────────────
-//
-// We go even simpler: record the true token length alongside the array so the
-// client can reconstruct without any per-fragment length metadata.
-function obfuscateToken(token) {
-    const totalLen  = token.length;
-    const fragLen   = Math.ceil(totalLen / FRAG_COUNT);   // each real fragment length (last may be shorter)
-
-    // Split into FRAG_COUNT real fragments, all padded to fragLen with random base64url
-    const realFrags = [];
-    for (let i = 0; i < FRAG_COUNT; i++) {
-        const slice = token.slice(i * fragLen, (i + 1) * fragLen);
-        const pad   = fragLen - slice.length;              // 0 for all but possibly the last
-        realFrags.push(slice + (pad > 0 ? randomBase64urlString(pad) : ''));
-    }
-
-    // Build GARBAGE_INDICES.length garbage fragments, each exactly fragLen chars
-    const garbageFrags = GARBAGE_INDICES.map(() => randomBase64urlString(fragLen));
-
-    // Assemble the 10-slot array
-    const slots = new Array(TOTAL_SLOTS);
-    REAL_INDICES.forEach((slotIdx, fragOrder) => {
-        slots[slotIdx] = realFrags[fragOrder];
-    });
-    GARBAGE_INDICES.forEach((slotIdx, garbageOrder) => {
-        slots[slotIdx] = garbageFrags[garbageOrder];
-    });
-
-    return { slots, fragLen, totalLen };
-}
-
 // ─── Auth middleware ───────────────────────────────────────────────────────────
 
 async function requireAuth(req, res, next) {
@@ -253,21 +181,9 @@ app.post('/login', async (req, res) => {
 
     try {
         const sessionId = await createSession(user.id, user.username, userAgent);
-        const token     = issueToken(user.id, user.username, sessionId);
-
-        // ── Fragment obfuscation ──────────────────────────────────────────
-        // Split the JWT into 5 real fragments + 5 garbage fragments,
-        // placed at fixed indices [0,1,9,7,5] in a 10-slot array.
-        // The client reassembles via arr[0]+arr[1]+arr[9]+arr[7]+arr[5],
-        // then trims to `tl` (true length) to strip padding from the last fragment.
-        const { slots, fragLen: fl, totalLen: tl } = obfuscateToken(token);
-
+        const token = issueToken(user.id, user.username, sessionId);
         console.log(`LOGIN OK | userId: ${user.id} | username: ${user.username} | sessionId: ${sessionId}`);
-
-        // `fl` (fragment length) lets the client know how much of each slot is
-        // real vs padding. `tl` (true length) lets it trim the final concat.
-        res.json({ [RESP_KEY]: slots, fl, tl });
-
+        res.json({ token });
     } catch (err) {
         console.error('Login error:', err.message);
         res.status(500).json({ error: 'Internal server error' });
@@ -301,8 +217,7 @@ app.post('/refresh', async (req, res) => {
         const newSessionId = await refreshSession(payload.sessionId, payload.userId, payload.username, userAgent);
         const newToken = issueToken(payload.userId, payload.username, newSessionId);
         console.log(`REFRESH OK | userId: ${payload.userId} | new sessionId: ${newSessionId}`);
-	const { slots, fragLen: fl, totalLen: tl } = obfuscateToken(newToken);
-	res.json({ [RESP_KEY]: slots, fl, tl });
+        res.json({ token: newToken });
     } catch (err) {
         console.error('Refresh error:', err.message);
         res.status(500).json({ error: 'Internal server error' });
