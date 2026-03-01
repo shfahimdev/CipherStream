@@ -20,8 +20,9 @@ services:
     ports:
       - "3000:3000"
     environment:
-      - JWT_SECRET="amar12345tomar56789shobarmile@#$%^tarpore<>?/;'::"
-      - URL_SIGNING_SECRET="cipherstream-url-signing-secret-change-before-production"
+      - JWT_SECRET=${JWT_SECRET}
+      - URL_SIGNING_SECRET=${URL_SIGNING_SECRET}
+      - SERVER_PEPPER=${SERVER_PEPPER}
       - REDIS_URL=redis://host.docker.internal:6379/1
       - SEGMENT_BASE_URL=http://100.127.209.5:8080/videos/sample
       - KEY_SERVER_URL=http://100.127.209.5:3000

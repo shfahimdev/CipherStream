@@ -287,8 +287,20 @@ app.get('/key', requireAuth, (req, res) => {
 
     const { sessionId, userId } = req.user;
 
+    // Remove pepper mask baked in by rotate.sh before sending to client
+    const SERVER_PEPPER = process.env.SERVER_PEPPER;
+    if (!SERVER_PEPPER) {
+        console.error('SERVER_PEPPER env var not set');
+        return res.status(500).json({ error: 'Server misconfigured' });
+    }
+    const pepperMask = crypto.createHash('sha256').update(SERVER_PEPPER).digest().slice(0, 16);
+    const unmaskedHalfA = Buffer.alloc(16);
+    for (let i = 0; i < 16; i++) unmaskedHalfA[i] = halfA[i] ^ pepperMask[i];
+    pepperMask.fill(0);
+
     const wrappingKey = deriveWrappingKey(sessionId, userId);
-    const encryptedHalfA = encryptHalfA(halfA, wrappingKey);
+    const encryptedHalfA = encryptHalfA(unmaskedHalfA, wrappingKey);
+    unmaskedHalfA.fill(0);
 
     // Defensive: zero the local wrappingKey buffer after use
     wrappingKey.fill(0);
