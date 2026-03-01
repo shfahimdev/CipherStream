@@ -8,7 +8,7 @@ const path = require('path');
 const app = express();
 const SECRET = process.env.JWT_SECRET;
 const URL_SIGNING_SECRET = process.env.URL_SIGNING_SECRET;
-const AES_KEY_PATH = '/videos/sample/enc.key';
+const HALF_A_PATH = '/videos/sample/halfA.bin';   // written by rotate.sh, read per-request
 const M3U8_PATH = '/videos/sample/index.m3u8';
 const SEGMENT_BASE_URL = process.env.SEGMENT_BASE_URL || 'http://localhost:8080/videos/sample';
 
@@ -96,24 +96,43 @@ function signSegmentUrl(userId, filename) {
 }
 
 function verifySegmentUrl(userId, exp, sig, filename) {
-    // Check expiry first
     const now = Math.floor(Date.now() / 1000);
     if (now > exp) return { valid: false, reason: 'url expired' };
 
-    // Recompute HMAC and compare
     const payload = `${userId}:${exp}:${filename}`;
     const expected = crypto
         .createHmac('sha256', URL_SIGNING_SECRET)
         .update(payload)
         .digest('hex');
 
-    // Constant-time comparison to prevent timing attacks
     const sigBuf = Buffer.from(sig, 'hex');
     const expBuf = Buffer.from(expected, 'hex');
     if (sigBuf.length !== expBuf.length) return { valid: false, reason: 'invalid signature' };
     if (!crypto.timingSafeEqual(sigBuf, expBuf)) return { valid: false, reason: 'invalid signature' };
 
     return { valid: true };
+}
+
+// ─── Phase X: Key wrapping helper ────────────────────────────────────────────
+//
+// wrappingKey = first 16 bytes of SHA-256(sessionId + userId)
+// halfA is encrypted with wrappingKey using AES-128-ECB.
+// The raw halfA and realKey are never transmitted.
+
+function deriveWrappingKey(sessionId, userId) {
+    const hash = crypto.createHash('sha256')
+        .update(sessionId)
+        .update(userId)
+        .digest();
+    return hash.slice(0, 16); // first 16 bytes → AES-128 key
+}
+
+function encryptHalfA(halfABuf, wrappingKey) {
+    // AES-128-ECB: no IV, single 16-byte block
+    const cipher = crypto.createCipheriv('aes-128-ecb', wrappingKey, null);
+    cipher.setAutoPadding(false); // halfA is exactly 16 bytes, no padding needed
+    const encrypted = Buffer.concat([cipher.update(halfABuf), cipher.final()]);
+    return encrypted; // exactly 16 bytes
 }
 
 // ─── Auth middleware ───────────────────────────────────────────────────────────
@@ -228,7 +247,6 @@ app.get('/manifest', requireAuth, (req, res) => {
         }
 
         // Rewrite the key URI to point to our key server
-        // #EXT-X-KEY:METHOD=AES-128,URI="...",IV=0x...
         if (trimmed.startsWith('#EXT-X-KEY')) {
             return trimmed.replace(/URI="[^"]*"/, `URI="${process.env.KEY_SERVER_URL || 'http://localhost:3000'}/key"`);
         }
@@ -242,18 +260,46 @@ app.get('/manifest', requireAuth, (req, res) => {
     res.send(rewritten);
 });
 
-// GET /key — validate JWT + session, serve AES key
+// GET /key — Phase X: returns encrypted halfA, not the raw AES key
+//
+// Flow:
+//   1. Validate JWT + Redis session (requireAuth)
+//   2. Read halfA from file (written by rotate.sh at rotation time)
+//   3. Derive wrappingKey = first 16 bytes of SHA-256(sessionId + userId)
+//   4. Encrypt halfA with wrappingKey using AES-128-ECB
+//   5. Return 16-byte encrypted blob
+//
+// The console attack — fetch('/key') → raw AES key — is completely broken.
+// The returned blob is useless without the WASM module containing halfB.
 app.get('/key', requireAuth, (req, res) => {
-    console.log(`KEY SERVED | userId: ${req.user.userId} | username: ${req.user.username} | sessionId: ${req.user.sessionId}`);
-    const key = fs.readFileSync(AES_KEY_PATH);
+    let halfA;
+    try {
+        halfA = fs.readFileSync(HALF_A_PATH);
+    } catch (err) {
+        console.error('Failed to read halfA:', err.message);
+        return res.status(500).json({ error: 'Key material unavailable' });
+    }
+
+    if (halfA.length !== 16) {
+        console.error(`halfA wrong size: ${halfA.length} bytes`);
+        return res.status(500).json({ error: 'Key material corrupt' });
+    }
+
+    const { sessionId, userId } = req.user;
+
+    const wrappingKey = deriveWrappingKey(sessionId, userId);
+    const encryptedHalfA = encryptHalfA(halfA, wrappingKey);
+
+    // Defensive: zero the local wrappingKey buffer after use
+    wrappingKey.fill(0);
+
+    console.log(`KEY SERVED (encrypted) | userId: ${userId} | sessionId: ${sessionId}`);
     res.setHeader('Content-Type', 'application/octet-stream');
-    res.send(key);
+    res.setHeader('Cache-Control', 'no-cache, no-store');
+    res.send(encryptedHalfA);
 });
 
 // GET /validate — called by Nginx auth_request to validate signed segment URLs
-// Nginx forwards the full original request URI as the X-URI header.
-// uid, exp, sig are parsed from the query string embedded in that URI.
-// Must return 200 or 403. No body needed by Nginx.
 app.get('/validate', (req, res) => {
     const uri = req.headers['x-uri'];
 
@@ -262,8 +308,6 @@ app.get('/validate', (req, res) => {
         return res.sendStatus(403);
     }
 
-    // Parse the query string out of the URI
-    // e.g. /videos/sample/seg000.ts?uid=u003&exp=...&sig=...
     const urlObj = new URL(uri, 'http://localhost');
     const uid = urlObj.searchParams.get('uid');
     const exp = urlObj.searchParams.get('exp');
