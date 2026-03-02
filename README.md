@@ -1,33 +1,285 @@
-# CipherStream 
+# CipherStream
 
-Encrypted HLS video delivery with JWT-gated key server. Blocks yt-dlp and direct URL attacks against edtech course content.
-
----
-
-## How It Works
-
-FFmpeg slices and AES-128 encrypts a video into HLS segments. A Node.js key server controls access to the decryption key using JWT validation. The browser player fetches an auth token first, then decrypts and plays segments on the fly. Without a valid token, the key server returns 403 and all downloaded segments are unplayable garbage.
-
-```
-Browser → GET /token → Key Server
-Browser → GET index.m3u8 → Nginx
-Browser → GET /key (+ JWT) → Key Server validates → returns AES key
-Browser → decrypts segments → plays video
-```
+Encrypted HLS video delivery with JWT-gated key server and forensic watermarking.
+Built for Bangladeshi edtech platforms losing revenue to piracy.
 
 ---
 
-## Stack
+## What This Is
 
-| Component | Technology |
+FFmpeg slices and AES-128 encrypts video into HLS segments. A Node.js key server controls
+access using short-lived JWTs bound to Redis sessions. The AES key is never transmitted
+in plaintext — it is XOR-split, one half compiled into a daily-rotated WASM binary, the
+other half encrypted per-session before delivery. Segment URLs are HMAC-signed and
+validated at the edge before Nginx serves a single byte.
+
+The goal is not "impossible to pirate." That does not exist. The goal is making piracy
+more expensive in time and effort than the content is worth.
+
+---
+
+## Threat Model
+
+| Attack | Status |
 |---|---|
-| Video processing | FFmpeg |
-| Video delivery | Nginx |
-| Key server | Node.js + Express |
-| Auth | JWT |
-| Encryption | AES-128-CBC |
-| Player | hls.js |
-| Infrastructure | Docker Compose |
+| yt-dlp / direct URL download | Blocked — segments encrypted |
+| Shared signed URLs | Blocked — segments encrypted |
+| fetch('/key') from console | Blocked — returns session-bound ciphertext |
+| Copied JWT used elsewhere | Blocked — 30s TTL + Redis session binding |
+| Different User-Agent with copied JWT | Blocked — session killed immediately |
+| Second login (credential sharing) | Blocked — first session killed |
+| WASM reverse engineering | Hard — daily rotation limits shelf life |
+| Screen recording / OBS | Not stopped — analog hole, unsolvable |
+| Camera at screen | Not stopped — analog hole, unsolvable |
+
+---
+
+## Architecture
+
+```
+rotate.sh (daily, Arch Linux)
+  enc.key (16B)
+    ├── XOR → halfA → videos/sample/halfA.bin      (read per-request by key server)
+    └── XOR → halfB → keyunwrap.c → emcc
+                          └── nginx/static/keyunwrap.wasm   (halfB baked in)
+                          └── nginx/static/keyunwrap.js     (emscripten glue)
+
+Browser (IIFE — nothing on window except window.login)
+  1. POST /login → JWT { userId, username, sessionId, exp: 30s }
+  2. Load WASM → KeyUnwrapModule (hard fail if unavailable, no fallback)
+  3. GET /manifest (Bearer token) → signed m3u8
+  4. PhaseXLoader intercepts key requests
+       GET /key (Bearer token) → 16 bytes encrypted halfA
+       WASM: unwrapKey(encHalfA, sessionId, userId) → realKey
+       callbacks.onSuccess({ data: Uint8Array })
+  5. Every 25s: POST /refresh → new JWT + new sessionId
+  6. GET /videos/sample/seg*.ts?uid=&exp=&sig=
+       Nginx auth_request → GET /validate → 200 or 403
+
+Key Server (keyserver/)
+  POST /login       → validate credentials → createSession() → JWT
+  POST /refresh     → validateSession() → refreshSession() → new JWT
+  GET  /manifest    → requireAuth → read m3u8 → rewrite with signed URLs
+  GET  /key         → requireAuth → read halfA → deriveWrappingKey → encryptHalfA → 16B
+  GET  /validate    → parse X-URI → verifySegmentUrl → 200 or 403
+
+Nginx
+  /static/          → WASM + JS glue, no-cache, no-store (daily rotation)
+  /videos/*.ts      → auth_request /_auth_segment → key server validate
+  *.key             → deny all
+```
+
+---
+
+## Project Structure (Post-Refactor Target)
+
+```
+CipherStream/
+├── README.md
+├── docker-compose.yml
+├── rotate.sh                          ← orchestration only, calls split_key.py + emcc
+│
+├── scripts/
+│   └── split_key.py                   ← extracted from rotate.sh heredoc
+│
+├── keyunwrap.c                        ← WASM source, halfB injected at compile time
+│
+├── keyserver/
+│   ├── server.js                      ← entry point, bootstrap, app.listen() only
+│   ├── app.js                         ← Express setup, middleware, route mounting
+│   ├── config.js                      ← all env vars read + validated at startup
+│   │
+│   ├── routes/
+│   │   ├── auth.js                    ← POST /login, POST /refresh
+│   │   ├── key.js                     ← GET /key
+│   │   ├── manifest.js                ← GET /manifest
+│   │   └── validate.js                ← GET /validate
+│   │
+│   ├── middleware/
+│   │   └── requireAuth.js             ← JWT verify + Redis session check
+│   │
+│   └── services/
+│       ├── session.js                 ← createSession, validateSession, refreshSession
+│       ├── crypto.js                  ← deriveWrappingKey, encryptHalfA, signSegmentUrl, verifySegmentUrl
+│       ├── manifest.js                ← resolveSegmentUrl(userId, filename) ← watermark seam
+│       └── users.js                   ← user lookup (swap for DB in Phase 6)
+│
+├── nginx/
+│   ├── conf/default.conf
+│   ├── index.html                     ← shell only, script tags, no inline JS
+│   └── static/
+│       ├── app.js                     ← login flow, token refresh, player init
+│       ├── loader.js                  ← PhaseXLoader (hls.js custom key loader)
+│       ├── wasm.js                    ← WASM loading, unwrapKey wrapper
+│       ├── keyunwrap.js               ← emscripten glue (generated by rotate.sh)
+│       └── keyunwrap.wasm             ← compiled binary (generated by rotate.sh)
+│
+└── videos/
+    └── sample/
+        ├── halfA.bin                  ← written by rotate.sh, read per-request
+        ├── enc.key                    ← never served, blocked by Nginx
+        ├── enc.keyinfo
+        ├── index.m3u8
+        └── seg*.ts
+```
+
+---
+
+## Roadmap
+
+### ✅ Phase 1 — HLS Encryption
+FFmpeg AES-128 encrypted segments. `enc.key` blocked from Nginx. `enc.keyinfo` wires
+FFmpeg to the key server URI.
+
+### ✅ Phase 2 — Key Server + Login
+`POST /login` with username + password. JWT issued only after successful authentication.
+`GET /key` logs which user fetched the key. Anonymous token issuance removed.
+
+### ✅ Phase 3 — Session Security
+30-second short-lived tokens. Silent refresh every 25 seconds in the player. Redis session
+binding — token tied to User-Agent at issuance. Second login kills first session
+immediately. Concurrent session limit enforced.
+
+### ✅ Phase 4 — Signed Expiring Segment URLs
+HMAC-SHA256 signed segment URLs with 1-hour expiry. Nginx `auth_request` validates every
+`.ts` request via key server before serving. `crypto.timingSafeEqual` prevents timing
+attacks on signature comparison.
+
+### ✅ Phase X — Client-Side Key Hardening
+AES key XOR-split into halfA + halfB. halfB compiled into daily-rotated WASM binary.
+halfA encrypted with per-session wrapping key (SHA-256 of sessionId + userId) before
+delivery. `fetch('/key')` from console returns useless ciphertext. WASM instance and hls
+instance not accessible from window. All key material zeroed after use.
+
+---
+
+### 🔲 Phase 5 — Refactor
+Clean the codebase before adding anything else. This is not optional.
+
+**`keyserver/server.js`**
+- Split into `routes/`, `middleware/`, `services/`, `config.js`
+- No business logic in route handlers
+- Redis only touched inside `services/session.js`
+- All env vars validated at startup in `config.js` — process exits on missing required vars
+
+**`rotate.sh`**
+- Extract Python key-splitting logic into `scripts/split_key.py`
+- Bash becomes orchestration only
+- Add post-compile verification — confirm `.wasm` and `.js` exist and are non-zero before printing success
+- Fix `OLD_HALF_A_HASH` scope — don't rely on bash function shared scope
+
+**`nginx/index.html`**
+- Split into `app.js`, `loader.js`, `wasm.js`
+- `index.html` becomes a shell with script tags
+- Each file has one job and does not know about the others
+
+**`keyunwrap.c`**
+- Fix comment at top — function signature does not match implementation (missing `const` qualifiers)
+- Consistent comment style across all functions
+- Do this last — touching it means recompiling WASM, do it when you have another reason to recompile
+
+---
+
+### 🔲 Phase 6 — Obfuscation + Response Poisoning
+Do this after refactor. These changes touch the same files — doing it before means doing it twice.
+
+**Obfuscation**
+- Strip WASM export names — replace `unwrapKey` with a meaningless identifier
+- Emscripten dead code injection — fake crypto operations that trace to nowhere
+- JS minification + mangling via Terser — all frontend JS through the build step
+- Inline JS glue into the IIFE — remove `keyunwrap.js` as a separately fetchable file
+- Versioned WASM URLs — `/static/keyunwrap.v{date}.wasm` for CDN cache correctness after rotation
+
+**Response Poisoning**
+- Fake key on auth failure — return 16 bytes of random garbage with HTTP 200 instead of 403
+  on session validation failure. Attacker tooling thinks it succeeded. Segments won't decrypt.
+- Segment poisoning — serve valid-looking `.ts` container with garbage payload instead of 403
+  on invalid signatures. Downloads cleanly. Won't play.
+- JWT honeypot logging — before killing a session on UA mismatch, log everything silently:
+  IP, User-Agent, timing, requested resource. Forensic data for identifying probing accounts.
+- Canary tokens — embed per-user fingerprint in signed URL parameters beyond `uid`.
+  If that URL appears in a request from a different session, you know who leaked it and when.
+- Manifest poisoning — on anomalous session behavior, mix one or two honeypot segment URLs
+  into the manifest. Legitimate hls.js players won't fetch them. Automated scrapers will.
+
+**Priority order within this phase:**
+1. Fake key on auth failure — breaks automated tooling immediately
+2. Canary tokens — feeds directly into watermarking forensics
+3. JS minification — low effort, raises the floor on DevTools analysis
+4. WASM export name stripping — closes the obvious entry point
+5. Dead code injection — high effort, marginal gain, do it last
+
+---
+
+### 🔲 Phase 7 — Forensic Watermarking
+The `resolveSegmentUrl(userId, filename)` seam in `services/manifest.js` is the only
+architectural decision watermarking forces during the refactor. Everything else slots in here.
+
+**Visible watermark**
+- Username / user ID burned into the player as a DOM overlay
+- Non-removable via DevTools (re-injected on DOM mutation)
+- Self-incrimination — leaked screen recording carries identity
+
+**Invisible A/B forensic watermark**
+- Pre-render two perceptually identical versions of every segment: `seg000_A.ts`, `seg000_B.ts`
+- Each user gets a unique deterministic A/B combination across the full video — seeded from
+  userId so the same user always gets the same variants across sessions
+- The combination is the fingerprint — stored in Redis / DB alongside the session
+- `resolveSegmentUrl(userId, filename)` returns the URL for the correct variant
+- Route handler does not change — the seam absorbs the entire watermarking logic
+- If a pirated copy surfaces: decode the A/B combination from the leaked segments,
+  look up the assignment store, identify the user
+
+**Storage implication**
+- Two variants of every segment doubles storage
+- At terabyte scale this is real cost — factor it into your Cloudflare R2 pricing before committing
+- R2 egress to Cloudflare network is free — this is why R2 is the right call over S3
+
+---
+
+### 🔲 Phase 8 — User DB + Platform
+- Replace in-memory `USERS` array with a real database (PostgreSQL recommended)
+- bcrypt for all passwords — the plaintext passwords are a time bomb
+- Password policy enforcement at registration — minimum length, complexity
+- Rate limiting on `POST /login` — `express-rate-limit`, 5 attempts per 15 minutes per IP
+- Admin dashboard — usage, active sessions, anomaly alerts
+- Upload UI for edtech admins
+- Multi-tenant support — separate keys, users, and signing secrets per client
+
+---
+
+### 🔲 Phase 9 — Production Infrastructure
+**Compute**
+- Hetzner for origin servers — key server, manifest service
+- Split key server into separate services if multi-tenant load warrants it:
+  Auth Service, Key Service, Manifest Service, Validation Service
+
+**Storage**
+- Cloudflare R2 for video segments — terabyte scale, free egress to Cloudflare network
+- Redis Cluster — single Redis instance is a single point of failure
+  Session loss on Redis failure kicks every active user mid-lecture
+
+**Edge**
+- Cloudflare Workers for segment URL validation — removes `auth_request` round trip to origin
+  At 10,000 concurrent streams, HMAC validation at origin is 1000 requests/second
+  Edge validation eliminates this entirely
+- Cloudflare Tunnel — no open ports on origin
+
+**CDN + Rotation**
+- Versioned WASM URLs required — `/static/keyunwrap.v{date}.wasm`
+  Daily rotation without versioned URLs means CDN serves stale WASM to new sessions
+- Cache-Control headers already set to no-cache — versioned URLs make this reliable
+
+**Secrets**
+- Move `JWT_SECRET` and `URL_SIGNING_SECRET` to a secrets manager
+- Never in `.env` files committed to git
+- Separate signing secrets per tenant in multi-tenant deployment
+
+**Scaling constraints to keep in mind**
+- Key server is stateful — all instances must point at the same Redis
+- Manifest generation is per-request at origin — cache per session in Redis
+  With watermarking, manifest generation includes fingerprint lookup — cache is not optional
+- WASM rotation is a deploy event — automate it, don't run it manually at scale
 
 ---
 
@@ -40,7 +292,21 @@ docker compose up -d
 # open http://localhost:8080
 ```
 
-**Requirements:** Docker, Docker Compose, FFmpeg
+Requirements: Docker, Docker Compose, FFmpeg, Emscripten
+
+---
+
+## Key Rotation
+
+```bash
+./rotate.sh
+```
+
+Runs on the host (Arch Linux). No container restart needed. Reads `enc.key`, generates
+random halfB, derives `halfA = XOR(realKey, halfB)`, writes `halfA` to
+`videos/sample/halfA.bin`, compiles halfB into WASM, deploys to `nginx/static/`.
+
+Run daily. Changes are live immediately.
 
 ---
 
@@ -65,49 +331,37 @@ ffmpeg -i input.mp4 \
 
 ---
 
-## Project Structure
+## Security Audit Findings (March 2026)
 
-```
-CipherStream/
-├── LICENSE
-├── README.md
-├── context
-│   ├── sessions.md
-├── docker-compose.yml
-├── keyserver
-│   ├── halfA.bin
-│   ├── package-lock.json
-│   ├── package.json
-│   └── server.js
-├── keyunwrap.c
-├── nginx
-│   ├── conf
-│   │   └── default.conf
-│   ├── index.html
-│   └── static
-│       ├── keyunwrap.js
-│       └── keyunwrap.wasm
-├── package-lock.json
-├── rotate.sh
-└── videos
-    └── sample
-        ├── enc.key
-        ├── enc.keyinfo
-        ├── halfA.bin
-        ├── index.m3u8
-        ├── seg000.ts
-        ├── seg001.ts
+Tested against live server. All claims verified with real HTTP requests.
 
-```
+| Finding | Severity | Status |
+|---|---|---|
+| Weak passwords ("1234") | High | Fix in Phase 8 |
+| No rate limiting on /login | Medium | Fix in Phase 8 |
+| WASM export names readable | Low | Fix in Phase 6 |
+| No anti-debugging in WASM | Low | Fix in Phase 6 |
+| Direct download without login | — | Blocked ✅ |
+| Signed URL sharing | — | Blocked — segments encrypted ✅ |
+| Key extraction via console | — | Blocked — returns ciphertext ✅ |
+
+Fastest piracy method: screen recording at real-time playback speed.
+WASM reverse engineering estimated at 2–5 days for a professional.
+Daily key rotation limits the value of a cracked WASM binary.
 
 ---
 
-## Threat Model
+## The Honest Truth
 
-**Stops:** yt-dlp, direct URL downloading, link sharing with non-subscribers.
+No DRM is unbreakable. Not Netflix. Not Disney+. Not anyone.
 
-**Does not stop:** Screen recording (OBS), camera pointed at screen. This is a fundamental physical limitation. Visible watermarking makes it self-defeating.
+The goal is not "impossible to pirate." The goal is making piracy more expensive in time
+and effort than the content is worth. For 1000–1500 taka courses, three hours of real-time
+screen recording is a meaningful deterrent for the vast majority of users. The economics
+of mass distribution are broken because segments are encrypted and signed. Dedicated
+attackers with time exist — forensic watermarking makes them identifiable.
 
+---
 
 ## License
 
