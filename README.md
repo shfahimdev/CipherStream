@@ -69,19 +69,35 @@ ffmpeg -i input.mp4 \
 
 ```
 CipherStream/
+├── LICENSE
+├── README.md
+├── context
+│   ├── sessions.md
 ├── docker-compose.yml
-├── nginx/
-│   ├── conf/default.conf
-│   └── index.html
-├── keyserver/
-│   ├── server.js
-│   └── package.json
-└── videos/
-    └── sample/
-        ├── index.m3u8
-        ├── enc.key         ← never expose this publicly
+├── keyserver
+│   ├── halfA.bin
+│   ├── package-lock.json
+│   ├── package.json
+│   └── server.js
+├── keyunwrap.c
+├── nginx
+│   ├── conf
+│   │   └── default.conf
+│   ├── index.html
+│   └── static
+│       ├── keyunwrap.js
+│       └── keyunwrap.wasm
+├── package-lock.json
+├── rotate.sh
+└── videos
+    └── sample
+        ├── enc.key
         ├── enc.keyinfo
-        └── seg*.ts
+        ├── halfA.bin
+        ├── index.m3u8
+        ├── seg000.ts
+        ├── seg001.ts
+
 ```
 
 ---
@@ -92,26 +108,6 @@ CipherStream/
 
 **Does not stop:** Screen recording (OBS), camera pointed at screen. This is a fundamental physical limitation. Visible watermarking makes it self-defeating.
 
-**Current demo limitations:** `/token` issues tokens without login, token travels in URL query string. See `context/session_001.md` for fix plan.
-
----
-
-## Roadmap
-
-- [x] Encrypted HLS pipeline
-- [x] JWT key server
-- [x] Block enc.key from Nginx
-- [x] Token in Authorization header
-- [x] Real login system
-- [x] Redis session tracking
-- [x] Signed expiring URLs
-- [ ] Visible watermark overlay
-- [ ] Upload UI
-- [ ] Invisible watermark (A/B forensic)
-- [ ] Multi-tenant support
-- [ ] Cloudflare Workers + R2
-
----
 
 ## License
 
