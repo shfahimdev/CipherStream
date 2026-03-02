@@ -100,11 +100,11 @@ CipherStream/
 
 - [x] Encrypted HLS pipeline
 - [x] JWT key server
-- [ ] Block enc.key from Nginx
-- [ ] Token in Authorization header
-- [ ] Real login system
-- [ ] Redis session tracking
-- [ ] Signed expiring URLs
+- [x] Block enc.key from Nginx
+- [x] Token in Authorization header
+- [x] Real login system
+- [x] Redis session tracking
+- [x] Signed expiring URLs
 - [ ] Visible watermark overlay
 - [ ] Upload UI
 - [ ] Invisible watermark (A/B forensic)
