@@ -14,16 +14,6 @@
 
 set -euo pipefail
 
-# Load SERVER_PEPPER from .env if not already in environment
-if [[ -z "${SERVER_PEPPER:-}" ]]; then
-    if [[ -f "$(dirname "${BASH_SOURCE[0]}")/.env" ]]; then
-        export $(grep -v '^#' "$(dirname "${BASH_SOURCE[0]}")/.env" | grep SERVER_PEPPER | xargs)
-    fi
-fi
-if [[ -z "${SERVER_PEPPER:-}" ]]; then
-    fail "SERVER_PEPPER is not set. Export it or add it to .env"
-fi
-
 # ─── Paths ───────────────────────────────────────────────────────────────────
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -126,13 +116,12 @@ split_key() {
 
     # Compute halfA = XOR(realKey, halfB) in Python for reliable binary handling
     # Pass paths as arguments — no heredoc env var issues
-    python3 - "$AES_KEY_PATH" "$HALF_A_PATH" "$HALF_B_TMPPATH" "$SERVER_PEPPER" <<'PYEOF'
-import sys, os, hashlib
+    python3 - "$AES_KEY_PATH" "$HALF_A_PATH" "$HALF_B_TMPPATH" <<'PYEOF'
+import sys, os
 
 aes_key_path = sys.argv[1]
 half_a_path  = sys.argv[2]
 half_b_path  = sys.argv[3]
-pepper       = sys.argv[4]
 
 with open(aes_key_path, 'rb') as f:
     real_key = f.read(16)
@@ -142,11 +131,7 @@ if len(real_key) != 16:
     sys.exit(1)
 
 half_b = os.urandom(16)
-raw_half_a = bytes(a ^ b for a, b in zip(real_key, half_b))
-
-# XOR in pepper mask so halfA.bin is useless without SERVER_PEPPER
-pepper_mask = hashlib.sha256(pepper.encode()).digest()[:16]
-half_a = bytes(a ^ p for a, p in zip(raw_half_a, pepper_mask))
+half_a = bytes(a ^ b for a, b in zip(real_key, half_b))
 
 with open(half_a_path, 'wb') as f:
     f.write(half_a)
@@ -154,9 +139,8 @@ with open(half_a_path, 'wb') as f:
 with open(half_b_path, 'wb') as f:
     f.write(half_b)
 
-# Verify: XOR(halfA ^ pepperMask, halfB) should equal realKey
-check = bytes(a ^ p ^ b for a, p, b in zip(half_a, pepper_mask, half_b))
-
+# Verify: XOR(halfA, halfB) should equal realKey
+check = bytes(a ^ b for a, b in zip(half_a, half_b))
 if check != real_key:
     sys.stderr.write("ERROR: XOR verification failed — key split is corrupt\n")
     sys.exit(1)
