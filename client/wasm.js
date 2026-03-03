@@ -1,19 +1,27 @@
 // client/wasm.js
 //
-// Loads the WASM key unwrapper module and exposes a single function:
+// Loads the WASM key unwrapper and exposes a single function:
 //   unwrapKey(encBytes, sessionId, userId) → Uint8Array(16)
+//
+// The Emscripten JS glue (KeyUnwrapModule) is NOT fetched at runtime.
+// It is inlined into the bundle by build.js — KeyUnwrapModule is already
+// defined in the enclosing IIFE scope when this module executes.
+//
+// Only the .wasm binary is fetched at runtime (by the inlined glue via locateFile).
+// The binary URL is still /static/keyunwrap.wasm — no change there.
 //
 // The WASM instance is kept inside this module's closure.
 // Nothing is exposed on window.
 
 'use strict';
 
-import { WASM_JS_URL, WASM_BIN_URL } from './config.js';
+import { WASM_BIN_URL } from './config.js';
 
 let _mod = null;
 
 /**
- * Load and instantiate the WASM module.
+ * Instantiate the WASM module.
+ * KeyUnwrapModule is already in scope — inlined by build.js.
  * Must be called once after login before startPlayer().
  * Throws on any failure — no fallback.
  *
@@ -22,25 +30,12 @@ let _mod = null;
 export async function loadWasm() {
     if (_mod) return; // already loaded
 
-    await new Promise((resolve, reject) => {
-        const script  = document.createElement('script');
-        script.src    = WASM_JS_URL;
-        script.onerror = () => reject(new Error('Failed to fetch WASM JS glue'));
-        script.onload  = () => {
-            if (typeof KeyUnwrapModule !== 'function') {
-                reject(new Error('KeyUnwrapModule not defined after script load'));
-                return;
-            }
-            KeyUnwrapModule({
-                locateFile: (f) => f.endsWith('.wasm') ? WASM_BIN_URL : f,
-            }).then((m) => {
-                _mod = m;
-                resolve();
-            }).catch((err) => {
-                reject(new Error('WASM instantiation failed: ' + err.message));
-            });
-        };
-        document.head.appendChild(script);
+    if (typeof KeyUnwrapModule !== 'function') {
+        throw new Error('KeyUnwrapModule not defined — bundle may be corrupt or out of date');
+    }
+
+    _mod = await KeyUnwrapModule({
+        locateFile: (f) => f.endsWith('.wasm') ? WASM_BIN_URL : f,
     });
 }
 

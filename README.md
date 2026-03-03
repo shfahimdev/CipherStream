@@ -23,6 +23,7 @@ Built for Bangladeshi edtech. Designed to replace Vimeo for platforms where cont
 | Copied token used elsewhere | Blocked — 30s TTL, Redis session binding |
 | Different User-Agent with copied token | Blocked — session killed immediately |
 | Second login / credential sharing | Blocked — first session killed |
+| Fetching keyunwrap.js directly | Blocked — Nginx returns 403 |
 | Protocol reverse engineering | Hard — fake endpoints, poisoned flow, no readable source |
 | WASM reverse engineering | Hard — stripped exports, inlined glue, daily rotation limits shelf life |
 | AI-assisted exploitation | Hard — obfuscated protocol, misdirecting semantics, hallucination-inducing flow |
@@ -39,7 +40,21 @@ rotate.sh (daily, Arch Linux)
   enc.key (16B)
     ├── XOR → halfA → videos/sample/halfA.bin
     └── XOR → halfB → keyunwrap.c → emcc → wasm-opt
-                          └── nginx/static/ (glue inlined into app.bundle.js)
+                          └── nginx/static/keyunwrap.js  (build input only, never served)
+                          └── nginx/static/keyunwrap.wasm (served — binary only)
+
+BUILD PIPELINE (client/ → nginx/static/app.bundle.js)
+  Stage 1 — esbuild:
+    Bundles main.js + all imports into flat IIFE
+    Resolves ES modules, tree-shakes dead code
+  Stage 2 — Glue prepend:
+    keyunwrap.js inlined as preamble inside IIFE
+    KeyUnwrapModule in scope, never fetchable separately
+  Stage 3 — Terser:
+    Mangles entire combined source as one unit
+    KeyUnwrapModule → single char var
+    All internal names mangled
+    Reserved: login (HTML onclick), Hls (CDN global)
 
 BROWSER (app.bundle.js — minified, mangled, WASM glue inlined, unreadable)
   1. GET /pay        → fake config response, nonce encoded in build_ref field
@@ -74,9 +89,10 @@ INTERNAL SERVICES
   config.js    → all env vars validated at startup, process exits on missing.
 
 NGINX
-  /menu/       → auth_request /order before serving any .ts file
-  /static/     → serve bundle + WASM binary, no-cache, no-store
-  *.key        → deny all
+  /menu/            → auth_request /order before serving any .ts file
+  /static/          → serve bundle + WASM binary, no-cache, no-store
+  keyunwrap.js      → deny all (403) — glue is inlined into bundle
+  *.key             → deny all
 
 REDIS
   cipherstr:session:{sessionId}    → { userId, username, userAgent, issuedAt }  TTL 35s
@@ -127,6 +143,26 @@ WASM (client):
   4. realKey = XOR(halfA, halfB)   ← halfB baked into WASM at compile time
   5. zero all intermediates
   6. return realKey to hls.js
+```
+
+### Bundle Build Flow
+
+```
+rotate.sh
+  └── emcc keyunwrap.c → keyunwrap.js + keyunwrap.wasm
+
+client/build.js
+  ├── esbuild: main.js + imports → flat IIFE (tree-shaken, no minify)
+  ├── prepend: keyunwrap.js glue inside outer IIFE wrapper
+  └── Terser: mangle entire combined source
+        KeyUnwrapModule, PhaseXLoader, unwrapKey → single chars
+        login, Hls → reserved (called from outside bundle)
+        → nginx/static/app.bundle.js
+
+nginx/conf/default.conf
+  /static/keyunwrap.js  → 403 (file exists on disk, never served)
+  /static/keyunwrap.wasm → served (binary, fetched by inlined glue)
+  /static/app.bundle.js  → served (mangled, glue embedded)
 ```
 
 ### Watermark Flow
@@ -185,19 +221,17 @@ CipherStream/
 │   ├── index.html                   ← shell only, loads hls.js from CDN + app.bundle.js
 │   └── static/
 │       ├── app.bundle.js            ← built output: minified, mangled, WASM glue inlined
+│       ├── keyunwrap.js             ← build input only — blocked by Nginx (403)
 │       └── keyunwrap.wasm           ← compiled binary, halfB baked in, stripped, rotated daily
 │
 ├── client/                          ← frontend source, never served directly
-│   ├── config.js                    ← KEY_SERVER, WASM URLs, REFRESH_INTERVAL
+│   ├── config.js                    ← KEY_SERVER, WASM_BIN_URL, REFRESH_INTERVAL
 │   ├── auth.js                      ← /pay handshake, /tip login, /bill refresh loop
 │   ├── player.js                    ← hls.js init, PhaseXLoader key interception, /drink manifest fetch
-│   ├── wasm.js                      ← WASM loading, unwrapKey wrapper, memory zeroing
+│   ├── wasm.js                      ← WASM loading (KeyUnwrapModule from bundle scope), unwrapKey wrapper
 │   ├── main.js                      ← entry point, wires auth + wasm + player
-│   ├── build.js                     ← Terser bundler: inline glue + minify + mangle → app.bundle.js
-│   └── package.json
-│
-├── scripts/
-│   └── split_key.py                 ← reads enc.key, generates halfB, derives halfA, verifies XOR
+│   ├── build.js                     ← esbuild bundle + glue prepend + Terser mangle → app.bundle.js
+│   └── package.json                 ← esbuild + terser
 │
 └── videos/
     └── sample/
@@ -217,8 +251,6 @@ CipherStream/
 ### ✅ Phase 1 — Core Security
 HLS encryption, JWT auth, Redis sessions, signed segment URLs, client-side key hardening. Complete and verified.
 
-Verified against: yt-dlp, 1DM, direct URL download, fetch('/eat') from console, copied token, UA mismatch, credential sharing.
-
 ### ✅ Phase X — Client-Side Key Hardening
 XOR key split, WASM unwrapper with inline SHA-256 and AES-128-ECB, session-bound encrypted delivery. `fetch('/eat')` returns ciphertext. Raw key never transmitted.
 
@@ -226,10 +258,15 @@ XOR key split, WASM unwrapper with inline SHA-256 and AES-128-ECB, session-bound
 Clean separation of concerns. Monolithic `server.js` decomposed into `config.js`, `app.js`, and `services/`. No business logic in route handlers. Redis only in `session.js`. Crypto only in `crypto.js`. All env vars validated at startup.
 
 ### ✅ Phase 3 — Obfuscation
-Interface layer on top of clean internal services. Restaurant endpoints (`/pay /tip /drink /eat /bill /order /menu`). Opaque `cs2.` token (AES-256-GCM encrypted envelope, single-char field names, garbage fields). Nonce encoded in `/pay` response `build_ref` field, extracted from `X-Client-Trace` in `/tip`. Poison path on nonce failure — valid-looking token, silent decryption failure downstream. Drink token dependency between `/drink` and `/eat`. `client/` source split into five modules. Terser + mangling build → `app.bundle.js`. WASM debug sections stripped via `wasm-opt`. Emscripten glue inlined into bundle — no separately fetchable `keyunwrap.js`.
+Interface layer on top of clean internal services. Restaurant endpoints (`/pay /tip /drink /eat /bill /order /menu`). Opaque `cs2.` token. Nonce encoded in `/pay` response, extracted from `X-Client-Trace` in `/tip`. Poison path on nonce failure. Drink token dependency between `/drink` and `/eat`. Terser + mangling build.
+
+### ✅ Phase 6 (partial) — Build Pipeline Hardening
+esbuild + Terser two-stage pipeline. WASM glue (`keyunwrap.js`) inlined into `app.bundle.js` — no longer a separately fetchable file. Nginx returns 403 on direct access to `keyunwrap.js`. `KeyUnwrapModule` and all internal names mangled to single characters.
+
+**Remaining:** String obfuscation pass — endpoint names, header names, KEY_SERVER URL, and nonce positions are still readable as string literals in the bundle. Terser cannot mangle strings.
 
 ### 🔲 Phase 4 — Watermark
-Generate A and B variants for all demo segments using FFmpeg brightness filter. Implement `watermark.js` — deterministic A/B assignment seeded from userId, stored in Redis. Manifest service routes to correct variant per user. Manual identification script — given a suspected leaked file, extract A/B pattern, compare against Redis assignment store, output source user.
+Generate A and B variants for all demo segments using FFmpeg brightness filter. Implement `watermark.js` — deterministic A/B assignment seeded from userId, stored in Redis. Manifest service routes to correct variant per user. Manual identification script.
 
 ### 🔲 Phase 5 — Pitch
 Working end-to-end demo. yt-dlp fails live. Leaked copy identified live. Hulkenstein.
@@ -238,7 +275,7 @@ Working end-to-end demo. yt-dlp fails live. Leaked copy identified live. Hulkens
 
 ## Future
 
-What gets built after the first customer and funding depends on what they actually need.
+**String obfuscation** — build-time pass splitting string literals into computed expressions before Terser runs. Endpoint names, header names, server URL, nonce positions become unreadable without executing the bundle.
 
 **Platform hardening** — bcrypt passwords, real database, rate limiting on login, proper secrets management out of docker-compose.yml.
 
@@ -249,8 +286,6 @@ What gets built after the first customer and funding depends on what they actual
 **Obfuscation depth** — dead code injection in WASM, anti-debugging, versioned WASM URLs for CDN cache correctness after daily rotation.
 
 **Multi-tenant** — separate keys, signing secrets, and user stores per client. Admin dashboard per tenant.
-
-**Response poisoning** — fake key on auth failure returns HTTP 200 with garbage bytes. Segment poisoning on invalid signatures serves valid-looking container with garbage payload. Honeypot URLs in manifest for anomalous sessions.
 
 **Scale** — Redis Cluster, manifest caching per session, split key server into discrete auth and streaming services if multi-tenant load warrants it.
 
@@ -278,7 +313,7 @@ npm run build
 # outputs nginx/static/app.bundle.js
 ```
 
-Run after any changes to client source. Run before first `docker compose up`. The build inlines the WASM JS glue — run `./rotate.sh` first so `nginx/static/keyunwrap.js` exists.
+Run after any changes to client source. Run after `./rotate.sh` (which calls this automatically).
 
 ---
 
@@ -288,7 +323,7 @@ Run after any changes to client source. Run before first `docker compose up`. Th
 ./rotate.sh
 ```
 
-Runs on host (Arch Linux). No container restart needed. Reads `enc.key`, generates random halfB, derives `halfA = XOR(realKey, halfB)`, writes `halfA.bin`, compiles WASM with halfB baked in, strips debug sections, rebuilds `app.bundle.js` with new glue inlined. Run daily.
+Runs on host (Arch Linux). No container restart needed. Reads `enc.key`, generates random halfB, derives `halfA = XOR(realKey, halfB)`, writes `halfA.bin`, compiles WASM with halfB baked in, strips debug sections, inlines glue into `app.bundle.js`. Run daily.
 
 ---
 
