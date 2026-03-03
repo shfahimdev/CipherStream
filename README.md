@@ -20,7 +20,7 @@ Built for Bangladeshi edtech. Designed to replace Vimeo for platforms where cont
 | yt-dlp / direct URL download | Blocked — segments encrypted |
 | 1DM / download managers | Blocked — signed URLs, session bound |
 | fetch('/eat') from console | Blocked — returns session-bound ciphertext |
-| Copied token used elsewhere | Blocked — 30s TTL, opaque token, Redis session |
+| Copied token used elsewhere | Blocked — 30s TTL, Redis session binding |
 | Different User-Agent with copied token | Blocked — session killed immediately |
 | Second login / credential sharing | Blocked — first session killed |
 | Protocol reverse engineering | Hard — fake endpoints, poisoned flow, no readable source |
@@ -162,8 +162,8 @@ CipherStream/
 │   └── services/
 │       ├── session.js               ← createSession, validateSession, refreshSession, killSession
 │       ├── crypto.js                ← deriveWrappingKey, encryptHalfA, signSegmentUrl, verifySegmentUrl
-│       ├── manifest.js              ← readM3u8, rewriteSegmentUrls, injectHiddenValue
-│       ├── watermark.js             ← resolveVariant(userId, segmentName) → 'A' | 'B'
+│       ├── manifest.js              ← readM3u8, rewriteSegmentUrls, watermark routing hook
+│       ├── watermark.js             ← resolveVariant(userId, segmentName) → 'A' | 'B' (stub)
 │       └── users.js                 ← findUser(username, password)
 │
 ├── keyunwrap.c                      ← WASM source, halfB injected by rotate.sh at compile time
@@ -203,10 +203,8 @@ HLS encryption, JWT auth, Redis sessions, signed segment URLs, client-side key h
 
 Verified against: yt-dlp, 1DM, direct URL download, fetch('/eat') from console, copied token, UA mismatch, credential sharing.
 
----
-
-### 🔲 Phase 2 — Refactor
-Clean separation of concerns. Implement the folder structure above exactly. No business logic in route handlers. Redis only in `session.js`. Crypto only in `crypto.js`. All env vars validated in `config.js` at startup — process exits on any missing required var. Frontend split into `auth.js`, `player.js`, `wasm.js` in `client/`. Nothing user-facing changes in this phase.
+### ✅ Phase 2 — Refactor
+Clean separation of concerns. Monolithic `server.js` decomposed into `config.js`, `app.js`, and `services/` (`session.js`, `crypto.js`, `manifest.js`, `watermark.js`, `users.js`). No business logic in route handlers. Redis only in `session.js`. Crypto only in `crypto.js`. All env vars validated at startup — process exits on any missing required var. Watermark routing hook wired in `manifest.js`, stub in `watermark.js`. Nothing user-facing changed.
 
 ---
 
