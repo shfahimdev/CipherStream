@@ -260,10 +260,48 @@ Clean separation of concerns. Monolithic `server.js` decomposed into `config.js`
 ### ✅ Phase 3 — Obfuscation
 Interface layer on top of clean internal services. Restaurant endpoints (`/pay /tip /drink /eat /bill /order /menu`). Opaque `cs2.` token. Nonce encoded in `/pay` response, extracted from `X-Client-Trace` in `/tip`. Poison path on nonce failure. Drink token dependency between `/drink` and `/eat`. Terser + mangling build.
 
-### ✅ Phase 6 (partial) — Build Pipeline Hardening
+
+### ✅ Phase 6 — Build Pipeline Hardening
 esbuild + Terser two-stage pipeline. WASM glue (`keyunwrap.js`) inlined into `app.bundle.js` — no longer a separately fetchable file. Nginx returns 403 on direct access to `keyunwrap.js`. `KeyUnwrapModule` and all internal names mangled to single characters.
 
-**Remaining:** String obfuscation pass — endpoint names, header names, KEY_SERVER URL, and nonce positions are still readable as string literals in the bundle. Terser cannot mangle strings.
+String obfuscation pass in `client/build.js`. All protocol-sensitive string literals replaced with computed expressions before Terser runs: endpoint names (`/pay /tip /drink /eat /bill`), header names (`Authorization`, `X-Client-Trace`, `X-Drink-Token`, `Content-Type`), server URL, token prefix (`cs2.`), nonce carrier field (`build_ref`), drink token tag (`com.cs.t`). Three techniques used per string — XOR char arrays, split/reverse chunks, `atob()` — varied by length. Template literal tails, property accesses, and regex literals each handled with targeted transforms. Per-build random XOR seed ensures identical source produces a different bundle on each `rotate.sh` run.
+
+
+## Bundle Build Flow block — replace entirely:
+
+```
+rotate.sh (daily, Arch Linux)
+  enc.key (16B)
+    ├── XOR → halfA → videos/sample/halfA.bin
+    └── XOR → halfB → keyunwrap.c → emcc → wasm-opt
+                          └── nginx/static/keyunwrap.js  (build input only, never served)
+                          └── nginx/static/keyunwrap.wasm (served — binary only)
+
+BUILD PIPELINE (client/ → nginx/static/app.bundle.js)
+  Stage 1 — esbuild:
+    Bundles main.js + all imports into flat IIFE
+    Resolves ES modules, tree-shakes dead code
+  Stage 2 — Glue prepend:
+    keyunwrap.js inlined as preamble inside IIFE
+    KeyUnwrapModule in scope, never fetchable separately
+  Stage 3a — String obfuscation:
+    Target string literals replaced with computed expressions:
+      XOR char arrays     → /pay /tip /drink /eat /bill  cs2.  com.cs.t  build_ref  Bearer
+      Split/reverse chunks → Authorization  X-Client-Trace  X-Drink-Token  Content-Type  application/json
+      atob()              → http://100.127.209.5:3000  #EXT-X-SESSION-DATA tag prefix
+    Template literal tails rewritten to concatenation with obfuscated suffix
+    Property accesses (.build_ref) converted to computed bracket notation
+    Regex literals containing protocol strings converted to dynamic RegExp()
+    Per-build random XOR seed — bundle differs on every rotate.sh run
+  Stage 3b — Computed property key fix:
+    State-machine pass wraps obfuscated expressions in object key position with [brackets]
+  Stage 4 — Terser:
+    Mangles entire combined source as one unit
+    KeyUnwrapModule → single char var
+    All internal names mangled
+    Reserved: login (HTML onclick), Hls (CDN global)
+    Receives no target string literals — only runtime-evaluated expressions
+```
 
 ### 🔲 Phase 4 — Watermark
 Generate A and B variants for all demo segments using FFmpeg brightness filter. Implement `watermark.js` — deterministic A/B assignment seeded from userId, stored in Redis. Manifest service routes to correct variant per user. Manual identification script.
