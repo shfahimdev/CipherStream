@@ -1,5 +1,4 @@
-// keyserver/config.js 
-
+// keyserver/config.js
 'use strict';
 
 // All environment variables read and validated here at startup.
@@ -8,7 +7,7 @@
 // is worse than one that refuses to start.
 
 const REQUIRED = [
-    'JWT_SECRET',
+    'TOKEN_SECRET',
     'URL_SIGNING_SECRET',
 ];
 
@@ -19,7 +18,10 @@ if (missing.length > 0) {
 }
 
 module.exports = {
-    JWT_SECRET:          process.env.JWT_SECRET,
+    // TOKEN_SECRET: used to encrypt/decrypt cs2. token envelopes (AES-256-GCM)
+    // Replaces JWT_SECRET. Must be kept secret. Change before production.
+    TOKEN_SECRET:        process.env.TOKEN_SECRET,
+
     URL_SIGNING_SECRET:  process.env.URL_SIGNING_SECRET,
     REDIS_URL:           process.env.REDIS_URL           || 'redis://localhost:6379/1',
     KEY_SERVER_URL:      process.env.KEY_SERVER_URL      || 'http://localhost:3000',

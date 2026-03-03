@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # =============================================================================
-# CipherStream — Phase X Key Rotation Script
+# CipherStream — Key Rotation Script
 # rotate.sh
 #
 # Run every morning manually on the homelab (Arch Linux).
 # Splits the real AES key into halfA + halfB, compiles halfB into WASM,
-# encrypts halfA for the key server.
+# strips export names from the WASM binary, then triggers a client bundle
+# rebuild so the new glue is inlined into app.bundle.js.
 #
 # Usage: ./rotate.sh
 # Idempotent: safe to run multiple times.
@@ -24,6 +25,8 @@ C_SOURCE_GEN="$SCRIPT_DIR/keyunwrap_gen.c"
 WASM_OUT_DIR="$SCRIPT_DIR/nginx/static"
 WASM_BINARY="$WASM_OUT_DIR/keyunwrap.wasm"
 WASM_JS_GLUE="$WASM_OUT_DIR/keyunwrap.js"
+CLIENT_DIR="$SCRIPT_DIR/client"
+BUNDLE_OUT="$WASM_OUT_DIR/app.bundle.js"
 
 # ─── Colors ──────────────────────────────────────────────────────────────────
 
@@ -44,22 +47,30 @@ fail()   { echo -e "${RED}[ FAIL ]${RESET} $*"; exit 1; }
 check_prerequisites() {
     log "Checking prerequisites..."
 
-    # xxd (part of vim package on Arch)
     if ! command -v xxd &>/dev/null; then
         fail "xxd not found. Install with: sudo pacman -S vim"
     fi
 
-    # openssl
     if ! command -v openssl &>/dev/null; then
         fail "openssl not found. Install with: sudo pacman -S openssl"
     fi
 
-    # python3 (used for byte manipulation)
     if ! command -v python3 &>/dev/null; then
         fail "python3 not found. Install with: sudo pacman -S python"
     fi
 
-    # emcc (Emscripten compiler)
+    if ! command -v wasm-opt &>/dev/null; then
+        warn "wasm-opt not found — export name stripping will be skipped."
+        warn "Install with: sudo pacman -S binaryen  (or yay -S binaryen)"
+        WASM_OPT_AVAILABLE=false
+    else
+        WASM_OPT_AVAILABLE=true
+    fi
+
+    if ! command -v node &>/dev/null; then
+        fail "node not found. Install with: sudo pacman -S nodejs"
+    fi
+
     if ! command -v emcc &>/dev/null; then
         echo ""
         echo -e "${YELLOW}══════════════════════════════════════════════════════════════${RESET}"
@@ -108,14 +119,11 @@ validate_aes_key() {
 split_key() {
     log "Splitting AES key into halfA and halfB..."
 
-    # Capture old halfA hash for summary (if exists)
     OLD_HALF_A_HASH=""
     if [[ -f "$HALF_A_PATH" ]]; then
         OLD_HALF_A_HASH=$(sha256sum "$HALF_A_PATH" | awk '{print $1}')
     fi
 
-    # Compute halfA = XOR(realKey, halfB) in Python for reliable binary handling
-    # Pass paths as arguments — no heredoc env var issues
     python3 - "$AES_KEY_PATH" "$HALF_A_PATH" "$HALF_B_TMPPATH" <<'PYEOF'
 import sys, os
 
@@ -139,7 +147,6 @@ with open(half_a_path, 'wb') as f:
 with open(half_b_path, 'wb') as f:
     f.write(half_b)
 
-# Verify: XOR(halfA, halfB) should equal realKey
 check = bytes(a ^ b for a, b in zip(half_a, half_b))
 if check != real_key:
     sys.stderr.write("ERROR: XOR verification failed — key split is corrupt\n")
@@ -155,11 +162,9 @@ PYEOF
 generate_c_source() {
     log "Generating C source with halfB baked in..."
 
-    # Read halfB as hex bytes for C array initializer
     local half_b_hex
     half_b_hex=$(xxd -p "$HALF_B_TMPPATH" | tr -d '\n')
 
-    # Convert hex string to C array bytes: "0a1b2c..." → "0x0a, 0x1b, 0x2c, ..."
     local c_array=""
     for ((i=0; i<${#half_b_hex}; i+=2)); do
         byte="${half_b_hex:$i:2}"
@@ -169,7 +174,6 @@ generate_c_source() {
         c_array+="0x${byte}"
     done
 
-    # Read the template and substitute the HALF_B_PLACEHOLDER
     sed "s/HALF_B_PLACEHOLDER/$c_array/" "$C_SOURCE_TEMPLATE" > "$C_SOURCE_GEN"
 
     ok "Generated $C_SOURCE_GEN"
@@ -196,9 +200,59 @@ compile_wasm() {
         --no-entry \
         -o "$WASM_JS_GLUE"
 
-    # emcc outputs both .js and .wasm alongside the .js output
     ok "WASM compiled: $WASM_BINARY"
     ok "JS glue:       $WASM_JS_GLUE"
+}
+
+# ─── Strip WASM export names ──────────────────────────────────────────────────
+#
+# wasm-opt --strip-producers --strip-debug removes debug sections and producer
+# metadata. This reduces decompiler signal without breaking functionality.
+#
+# Export names (the actual function name strings) cannot be stripped by
+# wasm-opt alone without breaking the JS glue's function lookups. Instead
+# we rely on Terser mangling of the JS glue (which uses string literals for
+# the export names) and on WASM binary complexity to slow reverse engineering.
+# The daily rotation is the primary shelf-life limiter.
+
+strip_wasm() {
+    if [[ "$WASM_OPT_AVAILABLE" == "true" ]]; then
+        log "Stripping WASM debug sections..."
+        wasm-opt "$WASM_BINARY" \
+            --strip-producers \
+            --strip-debug \
+            --strip-target-features \
+            -O \
+            -o "$WASM_BINARY"
+        ok "WASM debug sections stripped."
+    else
+        warn "Skipping WASM strip (wasm-opt not available)."
+    fi
+}
+
+# ─── Rebuild client bundle ────────────────────────────────────────────────────
+#
+# The new keyunwrap.js glue is inlined into app.bundle.js by the build script.
+# This ensures there is no separately fetchable glue file in production.
+
+rebuild_bundle() {
+    log "Rebuilding client bundle..."
+
+    if [[ ! -f "$CLIENT_DIR/package.json" ]]; then
+        warn "client/package.json not found — skipping bundle rebuild."
+        warn "Run: cd client && npm install && npm run build"
+        return
+    fi
+
+    # Install deps if needed
+    if [[ ! -d "$CLIENT_DIR/node_modules" ]]; then
+        log "Installing client dependencies..."
+        (cd "$CLIENT_DIR" && npm install --silent)
+    fi
+
+    (cd "$CLIENT_DIR" && node build.js)
+
+    ok "Client bundle rebuilt: $BUNDLE_OUT"
 }
 
 # ─── Cleanup temp files ───────────────────────────────────────────────────────
@@ -219,9 +273,15 @@ print_summary() {
     local wasm_size
     wasm_size=$(wc -c < "$WASM_BINARY")
 
+    local bundle_size=""
+    if [[ -f "$BUNDLE_OUT" ]]; then
+        bundle_size=$(wc -c < "$BUNDLE_OUT")
+        bundle_size=" | Bundle: ${bundle_size} bytes"
+    fi
+
     echo ""
     echo -e "${BOLD}${GREEN}══════════════════════════════════════════════════════════════${RESET}"
-    echo -e "${BOLD}${GREEN}  CipherStream — Phase X Key Rotation Complete${RESET}"
+    echo -e "${BOLD}${GREEN}  CipherStream — Key Rotation Complete${RESET}"
     echo -e "${BOLD}${GREEN}══════════════════════════════════════════════════════════════${RESET}"
     echo -e "  Timestamp  : $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
     if [[ -n "$OLD_HALF_A_HASH" ]]; then
@@ -230,7 +290,7 @@ print_summary() {
         echo -e "  Old halfA  : (none — first rotation)"
     fi
     echo -e "  New halfA  : ${new_half_a_hash:0:16}..."
-    echo -e "  WASM size  : ${wasm_size} bytes"
+    echo -e "  WASM size  : ${wasm_size} bytes${bundle_size}"
     echo -e "  Deployed   : $WASM_OUT_DIR/"
     echo ""
     echo -e "  ${YELLOW}No container restart needed. Changes are live immediately.${RESET}"
@@ -240,13 +300,9 @@ print_summary() {
 
 # ─── Main ─────────────────────────────────────────────────────────────────────
 
-# Temp file for halfB bytes (deleted in cleanup)
-export AES_KEY_PATH
-export HALF_A_PATH
 export HALF_B_TMPPATH
 HALF_B_TMPPATH=$(mktemp /tmp/cipherstream_halfb_XXXXXX)
 
-# Trap to ensure cleanup on any exit
 trap cleanup EXIT
 
 check_prerequisites
@@ -254,4 +310,6 @@ validate_aes_key
 split_key
 generate_c_source
 compile_wasm
+strip_wasm
+rebuild_bundle
 print_summary

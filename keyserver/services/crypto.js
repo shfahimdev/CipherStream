@@ -1,4 +1,4 @@
-// keysever/services/crypto.js 
+// keyserver/services/crypto.js
 'use strict';
 
 const crypto = require('crypto');
@@ -26,14 +26,37 @@ function deriveWrappingKey(sessionId, userId) {
  * Encrypt halfA (16 bytes) with the given wrapping key using AES-128-ECB.
  * The raw AES key is never transmitted — only this ciphertext leaves the server.
  *
- * @param {Buffer} halfABuf   - exactly 16 bytes
+ * @param {Buffer} halfABuf    - exactly 16 bytes
  * @param {Buffer} wrappingKey - exactly 16 bytes
  * @returns {Buffer} 16 bytes ciphertext
  */
 function encryptHalfA(halfABuf, wrappingKey) {
     const cipher = crypto.createCipheriv('aes-128-ecb', wrappingKey, null);
-    cipher.setAutoPadding(false); // halfA is exactly 16 bytes, no padding needed
+    cipher.setAutoPadding(false);
     return Buffer.concat([cipher.update(halfABuf), cipher.final()]);
+}
+
+// ─── Drink token ──────────────────────────────────────────────────────────────
+//
+// The drink token is a 32-char hex string (16 bytes HMAC-SHA256 prefix) derived
+// from the sessionId. It's injected into the manifest by /drink and must be
+// present in X-Drink-Token at /eat.
+//
+// Derivation: HMAC-SHA256(sessionId, URL_SIGNING_SECRET)[0:16] → hex string
+// This binds the drink token to both the session and the signing secret.
+
+/**
+ * Derive the drink token for a session.
+ *
+ * @param {string} sessionId
+ * @returns {string} 32-char hex string
+ */
+function deriveDrinkToken(sessionId) {
+    return crypto
+        .createHmac('sha256', config.URL_SIGNING_SECRET)
+        .update(sessionId)
+        .digest('hex')
+        .slice(0, 32);
 }
 
 // ─── Signed segment URLs ──────────────────────────────────────────────────────
@@ -79,9 +102,32 @@ function verifySegmentUrl(userId, exp, sig, filename) {
     return { valid: true };
 }
 
+// ─── Timing-safe string compare ───────────────────────────────────────────────
+
+/**
+ * Timing-safe comparison of two strings.
+ * Returns true if equal, false otherwise.
+ *
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+function timingSafeCompare(a, b) {
+    try {
+        const aBuf = Buffer.from(String(a), 'utf8');
+        const bBuf = Buffer.from(String(b), 'utf8');
+        if (aBuf.length !== bBuf.length) return false;
+        return crypto.timingSafeEqual(aBuf, bBuf);
+    } catch {
+        return false;
+    }
+}
+
 module.exports = {
     deriveWrappingKey,
     encryptHalfA,
+    deriveDrinkToken,
     signSegmentUrl,
     verifySegmentUrl,
+    timingSafeCompare,
 };

@@ -38,72 +38,83 @@ Built for Bangladeshi edtech. Designed to replace Vimeo for platforms where cont
 rotate.sh (daily, Arch Linux)
   enc.key (16B)
     ├── XOR → halfA → videos/sample/halfA.bin
-    └── XOR → halfB → keyunwrap.c → emcc
-                          └── nginx/static/ (bundle includes inlined glue)
+    └── XOR → halfB → keyunwrap.c → emcc → wasm-opt
+                          └── nginx/static/ (glue inlined into app.bundle.js)
 
-BROWSER (built bundle — minified, mangled, unreadable)
-  1. GET /pay        → fake config response, nonce encoded non-obviously
+BROWSER (app.bundle.js — minified, mangled, WASM glue inlined, unreadable)
+  1. GET /pay        → fake config response, nonce encoded in build_ref field
   2. POST /tip       → login, nonce in X-Client-Trace header
                        wrong nonce → poisoned token, looks valid, fails silently downstream
                        right nonce → real token (cs2. opaque blob)
   3. GET /drink      → manifest, signed segment URLs
-                       response contains hidden value required for /eat
+                       response contains hidden drink token required for /eat
   4. GET /eat        → encrypted halfA
-                       missing hidden value → 16 wrong bytes, no error
+                       missing drink token → 16 random bytes, HTTP 200, no error
                        WASM unwraps → realKey → hls.js
-  5. GET /menu/*.ts  → Nginx serves correct A or B segment variant
+  5. GET /menu/*.ts  → Nginx auth_request → /order → serve or 403
   6. POST /bill      → token refresh, every 25s
 
 INTERFACE LAYER (thin, edge only — translation between external and internal)
-  /pay    → generate nonce, encode in fake config response
+  /pay    → generate nonce, encode in fake config build_ref field
   /tip    → extract nonce from X-Client-Trace header
-              valid   → auth service → real token
-              invalid → poison path → fake token (valid shape, wrong key material)
-  /drink  → manifest service → inject hidden value into response
-  /eat    → extract hidden value → crypto service → encrypted halfA
-              missing/wrong hidden value → 16 wrong bytes, HTTP 200
-  /bill   → session service → new token
+              valid   → auth service → real cs2. token + sessionId + userId
+              invalid → poison path → fake cs2. token (valid shape, no real session)
+  /drink  → manifest service → inject drink token into #EXT-X-SESSION-DATA tag
+  /eat    → validate X-Drink-Token → crypto service → encrypted halfA
+              missing/wrong drink token → 16 random bytes, HTTP 200
+  /bill   → session service → new token + new sessionId
   /order  → segment URL validation (Nginx auth_request only, never called by browser)
 
 INTERNAL SERVICES
-  session.js   → create, validate, refresh, kill. Redis only touched here.
-  crypto.js    → wrapping key derivation, halfA encryption, URL signing, verification
-  manifest.js  → read m3u8, rewrite segment URLs, watermark routing decision
-  watermark.js → resolveVariant(userId, segmentName) → A or B
-  users.js     → user lookup
-  config.js    → all env vars validated at startup, process exits on missing
+  session.js   → create, validate, refresh, kill. Redis only touched here. cs2. token issue/verify.
+  crypto.js    → wrapping key derivation, halfA encryption, drink token derivation, URL signing/verification.
+  manifest.js  → read m3u8, rewrite segment URLs, watermark routing decision.
+  watermark.js → resolveVariant(userId, segmentName) → A or B (stub — Phase 4).
+  users.js     → user lookup.
+  config.js    → all env vars validated at startup, process exits on missing.
 
 NGINX
   /menu/       → auth_request /order before serving any .ts file
-  /static/     → serve bundle, no-cache, no-store
+  /static/     → serve bundle + WASM binary, no-cache, no-store
   *.key        → deny all
 
 REDIS
   cipherstr:session:{sessionId}    → { userId, username, userAgent, issuedAt }  TTL 35s
   cipherstr:user-session:{userId}  → sessionId                                  TTL 35s
+  cipherstr:nonce:{nonce}          → "1"                                         TTL 120s
   cipherstr:watermark:{userId}     → { seg000: 'A', seg001: 'B', ... }          persistent
 ```
 
 ### Token Shape
 
-Tokens travel as a single opaque blob — `cs2.` prefix followed by a base64-encoded encrypted envelope. No dots inside. No three-part JWT structure. Standard JWT decoders produce nothing useful.
+Tokens travel as a single opaque blob — `cs2.` prefix followed by a base64-encoded AES-256-GCM encrypted envelope. No dots inside. No three-part JWT structure. Standard JWT decoders produce nothing useful. `atob()` from the console produces binary garbage.
 
 Internally the envelope contains real claims in single-character field names (`u` for userId, `s` for sessionId, `x` for expiry) plus five or six garbage fields with plausible-looking values that are randomly generated per issuance. The envelope is encrypted with a key derived from `TOKEN_SECRET`. Only the server can open it.
 
 ### Poisoned Flow
 
-Before login the client fetches `/pay` — a fake config endpoint that returns plausible-looking JSON (fake feature flags, fake app settings). A nonce is encoded non-obviously inside the response — embedded in a field that looks like a build version string at specific character positions.
+Before login the client fetches `/pay` — a fake config endpoint that returns plausible-looking JSON (fake feature flags, fake app settings). A nonce is encoded non-obviously inside the response — embedded in the `build_ref` field at specific character positions: `"v2.XXX.rYYY+stable"` where chars at positions 3,4,5 and 8,9,10 form the nonce.
 
-The login request (`/tip`) must include the nonce transformed in a specific way, passed in `X-Client-Trace` — a header that looks like telemetry instrumentation.
+The login request (`/tip`) must include the nonce transformed in a specific way, passed in `X-Client-Trace` — a header that looks like telemetry instrumentation. Transformation: reverse the nonce, base64-encode it.
 
-If the nonce is absent or wrong, the interface layer routes to the poison path. The poison path returns a token that passes structural validation but produces wrong key material at `/eat`. The client receives a valid-looking session and a video that silently fails to decrypt. No error is returned at any step. The attacker debugs the wrong thing.
+If the nonce is absent or wrong, the interface layer routes to the poison path. The poison path returns a token that passes structural validation but has no real Redis session. Any authenticated endpoint returns 403 or garbage bytes. The client receives a valid-looking session and a video that silently fails to decrypt. No error is returned at any step. The attacker debugs the wrong thing.
+
+### Drink Token Dependency
+
+After login, the client fetches `/drink` (the manifest). The response contains a hidden value embedded as a standard-looking HLS tag:
+
+```
+#EXT-X-SESSION-DATA:DATA-ID="com.cs.t",VALUE="<32-char hex>"
+```
+
+This tag is ignored by hls.js. The client must extract it and include it in every `/eat` request as `X-Drink-Token`. Missing or wrong value at `/eat` → 16 random bytes returned, HTTP 200, no error at any layer. The WASM module receives garbage and produces a garbage key. The video silently fails to decrypt.
 
 ### Key Unwrap Flow
 
 ```
 Server (GET /eat):
-  1. requireAuth — validate token, check Redis session
-  2. extract hidden value from request (set by /drink response)
+  1. requireAuth — validate cs2. token, check Redis session
+  2. validate X-Drink-Token: HMAC-SHA256(sessionId, URL_SIGNING_SECRET)[0:16]
   3. read halfA from videos/sample/halfA.bin
   4. wrappingKey = SHA-256(sessionId + userId)[0:16]
   5. encHalfA = AES-128-ECB(halfA, wrappingKey)
@@ -147,21 +158,22 @@ Identification:
 CipherStream/
 ├── README.md
 ├── docker-compose.yml
-├── rotate.sh                        ← orchestration: split_key.py + emcc + deploy
+├── rotate.sh                        ← orchestration: split_key.py + emcc + wasm-opt + bundle rebuild
 │
 ├── keyserver/
+│   ├── Dockerfile
 │   ├── server.js                    ← entry point, app.listen() only
 │   ├── app.js                       ← Express setup, middleware, mount interface layer
 │   ├── config.js                    ← all env vars read and validated at startup
 │   │
 │   ├── interface/
 │   │   ├── routes.js                ← /pay /tip /drink /eat /bill /order
-│   │   ├── nonce.js                 ← nonce generation, encoding into fake config, extraction from X-Client-Trace
-│   │   └── poison.js                ← poison path: fake token generation, wrong key material path
+│   │   ├── nonce.js                 ← nonce generation, encoding into build_ref, extraction from X-Client-Trace
+│   │   └── poison.js                ← poison path: fake cs2. token generation, isPoisonEnvelope detection
 │   │
 │   └── services/
-│       ├── session.js               ← createSession, validateSession, refreshSession, killSession
-│       ├── crypto.js                ← deriveWrappingKey, encryptHalfA, signSegmentUrl, verifySegmentUrl
+│       ├── session.js               ← createSession, validateSession, refreshSession, killSession, cs2. token issue/verify, nonce lifecycle
+│       ├── crypto.js                ← deriveWrappingKey, encryptHalfA, deriveDrinkToken, signSegmentUrl, verifySegmentUrl
 │       ├── manifest.js              ← readM3u8, rewriteSegmentUrls, watermark routing hook
 │       ├── watermark.js             ← resolveVariant(userId, segmentName) → 'A' | 'B' (stub)
 │       └── users.js                 ← findUser(username, password)
@@ -170,15 +182,19 @@ CipherStream/
 │
 ├── nginx/
 │   ├── conf/default.conf
-│   ├── index.html                   ← shell only, single script tag loading bundle
+│   ├── index.html                   ← shell only, loads hls.js from CDN + app.bundle.js
 │   └── static/
 │       ├── app.bundle.js            ← built output: minified, mangled, WASM glue inlined
-│       └── keyunwrap.wasm           ← compiled binary, halfB baked in, stripped export names
+│       └── keyunwrap.wasm           ← compiled binary, halfB baked in, stripped, rotated daily
 │
 ├── client/                          ← frontend source, never served directly
-│   ├── auth.js                      ← /pay handshake, login, token storage, refresh loop
-│   ├── player.js                    ← hls.js init, PhaseXLoader key interception, manifest loading
-│   └── wasm.js                      ← WASM loading, unwrapKey wrapper, memory zeroing
+│   ├── config.js                    ← KEY_SERVER, WASM URLs, REFRESH_INTERVAL
+│   ├── auth.js                      ← /pay handshake, /tip login, /bill refresh loop
+│   ├── player.js                    ← hls.js init, PhaseXLoader key interception, /drink manifest fetch
+│   ├── wasm.js                      ← WASM loading, unwrapKey wrapper, memory zeroing
+│   ├── main.js                      ← entry point, wires auth + wasm + player
+│   ├── build.js                     ← Terser bundler: inline glue + minify + mangle → app.bundle.js
+│   └── package.json
 │
 ├── scripts/
 │   └── split_key.py                 ← reads enc.key, generates halfB, derives halfA, verifies XOR
@@ -203,20 +219,17 @@ HLS encryption, JWT auth, Redis sessions, signed segment URLs, client-side key h
 
 Verified against: yt-dlp, 1DM, direct URL download, fetch('/eat') from console, copied token, UA mismatch, credential sharing.
 
+### ✅ Phase X — Client-Side Key Hardening
+XOR key split, WASM unwrapper with inline SHA-256 and AES-128-ECB, session-bound encrypted delivery. `fetch('/eat')` returns ciphertext. Raw key never transmitted.
+
 ### ✅ Phase 2 — Refactor
-Clean separation of concerns. Monolithic `server.js` decomposed into `config.js`, `app.js`, and `services/` (`session.js`, `crypto.js`, `manifest.js`, `watermark.js`, `users.js`). No business logic in route handlers. Redis only in `session.js`. Crypto only in `crypto.js`. All env vars validated at startup — process exits on any missing required var. Watermark routing hook wired in `manifest.js`, stub in `watermark.js`. Nothing user-facing changed.
+Clean separation of concerns. Monolithic `server.js` decomposed into `config.js`, `app.js`, and `services/`. No business logic in route handlers. Redis only in `session.js`. Crypto only in `crypto.js`. All env vars validated at startup.
 
----
-
-### 🔲 Phase 3 — Obfuscation
-Implement the interface layer on top of the clean internal services. Restaurant endpoints in reverse flow (`/pay /tip /drink /eat /bill /order /menu`). Opaque `cs2.` token replacing JWT. Nonce encoded in `/pay` response, extracted from `X-Client-Trace` in `/tip`. Poison path on nonce failure — valid-looking token, silent decryption failure downstream. Hidden value dependency between `/drink` and `/eat`. Terser + mangling build step on `client/` source → `app.bundle.js`. WASM export names stripped. Emscripten glue inlined into bundle — no separately fetchable `keyunwrap.js`.
-
----
+### ✅ Phase 3 — Obfuscation
+Interface layer on top of clean internal services. Restaurant endpoints (`/pay /tip /drink /eat /bill /order /menu`). Opaque `cs2.` token (AES-256-GCM encrypted envelope, single-char field names, garbage fields). Nonce encoded in `/pay` response `build_ref` field, extracted from `X-Client-Trace` in `/tip`. Poison path on nonce failure — valid-looking token, silent decryption failure downstream. Drink token dependency between `/drink` and `/eat`. `client/` source split into five modules. Terser + mangling build → `app.bundle.js`. WASM debug sections stripped via `wasm-opt`. Emscripten glue inlined into bundle — no separately fetchable `keyunwrap.js`.
 
 ### 🔲 Phase 4 — Watermark
 Generate A and B variants for all demo segments using FFmpeg brightness filter. Implement `watermark.js` — deterministic A/B assignment seeded from userId, stored in Redis. Manifest service routes to correct variant per user. Manual identification script — given a suspected leaked file, extract A/B pattern, compare against Redis assignment store, output source user.
-
----
 
 ### 🔲 Phase 5 — Pitch
 Working end-to-end demo. yt-dlp fails live. Leaked copy identified live. Hulkenstein.
@@ -252,7 +265,7 @@ docker compose up -d
 # open http://localhost:8080
 ```
 
-Requirements: Docker, Docker Compose, FFmpeg, Emscripten, Node.js
+Requirements: Docker, Docker Compose, FFmpeg, Emscripten, Node.js, binaryen (`wasm-opt`)
 
 ---
 
@@ -260,11 +273,12 @@ Requirements: Docker, Docker Compose, FFmpeg, Emscripten, Node.js
 
 ```bash
 cd client
+npm install
 npm run build
 # outputs nginx/static/app.bundle.js
 ```
 
-Run after any changes to client source. Run before first `docker compose up`.
+Run after any changes to client source. Run before first `docker compose up`. The build inlines the WASM JS glue — run `./rotate.sh` first so `nginx/static/keyunwrap.js` exists.
 
 ---
 
@@ -274,7 +288,7 @@ Run after any changes to client source. Run before first `docker compose up`.
 ./rotate.sh
 ```
 
-Runs on host (Arch Linux). No container restart needed. Reads `enc.key`, generates random halfB, derives `halfA = XOR(realKey, halfB)`, writes `halfA.bin`, compiles WASM with halfB baked in, strips export names, deploys to `nginx/static/`. Run daily.
+Runs on host (Arch Linux). No container restart needed. Reads `enc.key`, generates random halfB, derives `halfA = XOR(realKey, halfB)`, writes `halfA.bin`, compiles WASM with halfB baked in, strips debug sections, rebuilds `app.bundle.js` with new glue inlined. Run daily.
 
 ---
 

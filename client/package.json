@@ -1,0 +1,13 @@
+{
+  "name": "cipherstream-client",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.js",
+    "build:watch": "node --watch build.js"
+  },
+  "devDependencies": {
+    "terser": "^5.31.0"
+  }
+}
