@@ -3,24 +3,12 @@
 <head>
     <title>CipherStream Demo</title>
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1.6.15"></script>
+    <script disable-devtool-auto src='https://cdn.jsdelivr.net/npm/disable-devtool@0.3.7'></script>
     <style>
-        * { box-sizing: border-box; margin: 0; padding: 0; }
-        body { background: #111; color: #eee; font-family: sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; gap: 20px; }
-        #login { display: flex; flex-direction: column; gap: 12px; width: 320px; }
-        #login h2 { font-size: 1.2rem; color: #aaa; text-align: center; }
-        #login input { padding: 10px 14px; border-radius: 6px; border: 1px solid #333; background: #1e1e1e; color: #eee; font-size: 1rem; }
-        #login input:focus { outline: none; border-color: #555; }
-        #login button { padding: 10px; border-radius: 6px; border: none; background: #e50914; color: white; font-size: 1rem; cursor: pointer; }
-        #login button:hover { background: #c40812; }
-        #error { color: #e50914; font-size: 0.9rem; text-align: center; min-height: 1.2em; }
-        #player-wrap { display: none; flex-direction: column; align-items: center; gap: 12px; }
-        video { width: 860px; border-radius: 8px; }
-        #session-info { color: #555; font-size: 0.8rem; }
-        #wasm-error { color: #e50914; font-size: 0.95rem; text-align: center; max-width: 420px; line-height: 1.5; display: none; }
+        *{box-sizing:border-box;margin:0;padding:0}body{background:#111;color:#eee;font-family:sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;gap:20px}#login{display:flex;flex-direction:column;gap:12px;width:320px}#login h2{font-size:1.2rem;color:#aaa;text-align:center}#login input{padding:10px 14px;border-radius:6px;border:1px solid #333;background:#1e1e1e;color:#eee;font-size:1rem}#login input:focus{outline:none;border-color:#555}#login button{padding:10px;border-radius:6px;border:none;background:#e50914;color:white;font-size:1rem;cursor:pointer}#login button:hover{background:#c40812}#error{color:#e50914;font-size:0.9rem;text-align:center;min-height:1.2em}#player-wrap{display:none;flex-direction:column;align-items:center;gap:12px}video{width:860px;border-radius:8px}#session-info{color:#555;font-size:0.8rem}#wasm-error{color:#e50914;font-size:0.95rem;text-align:center;max-width:420px;line-height:1.5;display:none}
     </style>
 </head>
 <body>
-
     <div id="login">
         <h2>CipherStream</h2>
         <input id="username" type="text" placeholder="Username" autocomplete="username" />
@@ -28,258 +16,16 @@
         <button onclick="login()">Sign In</button>
         <div id="error"></div>
     </div>
-
     <div id="wasm-error">
         <strong>Playback unavailable.</strong><br>
         Security module failed to load. Please refresh the page or contact support.
     </div>
-
     <div id="player-wrap">
         <video id="player" controls></video>
         <div id="session-info"></div>
     </div>
-
     <script>
-    (function () {
-        'use strict';
-
-        const KEY_SERVER       = 'http://100.127.209.5:3000';
-        const WASM_JS_URL      = '/static/keyunwrap.js';
-        const REFRESH_INTERVAL = 25000;
-
-        let _token        = null;
-        let _refreshTimer = null;
-        let _wasmInstance = null;
-        let _wasmReady    = false;
-
-        const loginEl       = document.getElementById('login');
-        const playerWrapEl  = document.getElementById('player-wrap');
-        const errorEl       = document.getElementById('error');
-        const wasmErrorEl   = document.getElementById('wasm-error');
-        const sessionInfoEl = document.getElementById('session-info');
-        const videoEl       = document.getElementById('player');
-
-        function decodeJwtPayload(token) {
-            try {
-                const parts = token.split('.');
-                if (parts.length !== 3) throw new Error('malformed JWT');
-                const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-                const padded = b64 + '='.repeat((4 - b64.length % 4) % 4);
-                return JSON.parse(atob(padded));
-            } catch (e) { return null; }
-        }
-
-        function loadWasm() {
-            return new Promise((resolve, reject) => {
-                const script = document.createElement('script');
-                script.src = WASM_JS_URL;
-                script.onerror = () => reject(new Error('Failed to fetch WASM JS glue'));
-                script.onload = () => {
-                    if (typeof KeyUnwrapModule !== 'function') {
-                        reject(new Error('KeyUnwrapModule not defined after script load'));
-                        return;
-                    }
-                    KeyUnwrapModule({
-                        locateFile: function(f) {
-                            return f.endsWith('.wasm') ? '/static/keyunwrap.wasm' : f;
-                        }
-                    }).then(resolve).catch(function(err) {
-                        reject(new Error('WASM instantiation failed: ' + err.message));
-                    });
-                };
-                document.head.appendChild(script);
-            });
-        }
-
-        function showWasmError(err) {
-            console.error('[CipherStream] WASM load failure:', err);
-            loginEl.style.display = 'none';
-            playerWrapEl.style.display = 'none';
-            wasmErrorEl.style.display = 'block';
-        }
-
-        async function refreshToken() {
-            if (!_token) return;
-            try {
-                const res = await fetch(`${KEY_SERVER}/refresh`, {
-                    method: 'POST',
-                    headers: { 'Authorization': 'Bearer ' + _token }
-                });
-                if (!res.ok) {
-                    console.warn('[CipherStream] Session ended.');
-                    clearInterval(_refreshTimer);
-                    sessionInfoEl.textContent = 'Session ended. Please reload.';
-                    return;
-                }
-                const data = await res.json();
-                _token = data.token;
-                sessionInfoEl.textContent = `Token refreshed at ${new Date().toLocaleTimeString()}`;
-            } catch (err) {
-                console.warn('[CipherStream] Refresh failed:', err.message);
-            }
-        }
-
-        function startPlayer() {
-            const payload = decodeJwtPayload(_token);
-            if (!payload || !payload.sessionId || !payload.userId) {
-                showWasmError(new Error('Cannot decode JWT payload'));
-                return;
-            }
-
-            const sessionId = payload.sessionId;
-            const userId    = payload.userId;
-            const wasmMod   = _wasmInstance;
-
-            // ── WASM unwrap helper (closure-scoped) ───────────────────────
-            const unwrapKey = wasmMod.cwrap('unwrapKey', null, [
-                'number', 'string', 'string', 'number'
-            ]);
-            const malloc = wasmMod._malloc;
-            const free   = wasmMod._free;
-
-            function doUnwrap(encBytes) {
-                const pEnc = malloc(16);
-                const pOut = malloc(16);
-                wasmMod.HEAPU8.set(encBytes, pEnc);
-                encBytes.fill(0);
-                unwrapKey(pEnc, sessionId, userId, pOut);
-                wasmMod.HEAPU8.fill(0, pEnc, pEnc + 16);
-                free(pEnc);
-                const key = new Uint8Array(16);
-                key.set(wasmMod.HEAPU8.subarray(pOut, pOut + 16));
-                wasmMod.HEAPU8.fill(0, pOut, pOut + 16);
-                free(pOut);
-                return key;
-            }
-
-            // ── hls.js v1.x custom key loader ────────────────────────────
-            // In v1.x the correct approach is to extend the default loader
-            // and override load() for key context types only.
-            const DefaultLoader = Hls.DefaultConfig.loader;
-
-            function PhaseXLoader(config) {
-                DefaultLoader.call(this, config);
-            }
-            PhaseXLoader.prototype = Object.create(DefaultLoader.prototype);
-            PhaseXLoader.prototype.constructor = PhaseXLoader;
-
-            // Override load — intercept key requests, pass everything else
-            // to the default loader unchanged.
-            PhaseXLoader.prototype.load = function(context, config, callbacks) {
-                // In hls.js v1.6, context.type is undefined for key requests.
-                // Detect by URL — key requests hit our /key endpoint.
-                const isKeyRequest = context.url && context.url.includes('/key');
-                if (!isKeyRequest) {
-                    return DefaultLoader.prototype.load.call(this, context, config, callbacks);
-                }
-
-                const keyUrl   = context.url;
-                const trequest = performance.now();
-                const tok      = _token;
-
-                fetch(keyUrl, {
-                    headers: { 'Authorization': 'Bearer ' + tok }
-                })
-                .then(function(res) {
-                    if (!res.ok) throw new Error('Key fetch HTTP ' + res.status);
-                    return res.arrayBuffer();
-                })
-                .then(function(buf) {
-                    const encBytes = new Uint8Array(buf);
-                    if (encBytes.length !== 16) {
-                        throw new Error('Bad key length: ' + encBytes.length);
-                    }
-
-                    const realKey = doUnwrap(encBytes);
-                    const now = performance.now();
-
-                    // hls.js v1.x expects Uint8Array, not ArrayBuffer
-                    const keySnapshot = new Uint8Array(realKey);
-                    realKey.fill(0);
-
-                    callbacks.onSuccess(
-                        { data: keySnapshot, url: keyUrl },
-                        { trequest: trequest, tfirst: now, tload: now,
-                          loaded: 16, total: 16 },
-                        context,
-                        null
-                    );
-                })
-                .catch(function(err) {
-                    console.error('[CipherStream] Key load error:', err.message);
-                    callbacks.onError(
-                        { code: 0, text: err.message },
-                        context,
-                        null,
-                        null
-                    );
-                });
-            };
-
-            // ── Instantiate hls.js ────────────────────────────────────────
-            const hls = new Hls({
-                loader: PhaseXLoader,
-                xhrSetup: function(xhr, url) {
-                    if (url.includes(KEY_SERVER)) {
-                        xhr.setRequestHeader('Authorization', 'Bearer ' + _token);
-                    }
-                }
-            });
-
-            hls.loadSource(`${KEY_SERVER}/manifest`);
-            hls.attachMedia(videoEl);
-
-            loginEl.style.display = 'none';
-            playerWrapEl.style.display = 'flex';
-        }
-
-        window.login = async function() {
-            const username = document.getElementById('username').value.trim();
-            const password = document.getElementById('password').value;
-            errorEl.textContent = '';
-
-            if (!username || !password) {
-                errorEl.textContent = 'Please enter username and password.';
-                return;
-            }
-
-            let token;
-            try {
-                const res = await fetch(`${KEY_SERVER}/login`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ username, password })
-                });
-                const data = await res.json();
-                if (!res.ok) { errorEl.textContent = data.error || 'Login failed.'; return; }
-                token = data.token;
-            } catch (err) {
-                errorEl.textContent = 'Could not reach key server.';
-                return;
-            }
-
-            if (!_wasmReady) {
-                try {
-                    errorEl.textContent = 'Loading security module…';
-                    _wasmInstance = await loadWasm();
-                    _wasmReady = true;
-                    errorEl.textContent = '';
-                } catch (err) {
-                    showWasmError(err);
-                    return;
-                }
-            }
-
-            _token = token;
-            _refreshTimer = setInterval(refreshToken, REFRESH_INTERVAL);
-            startPlayer();
-        };
-
-        document.addEventListener('keydown', function(e) {
-            if (e.key === 'Enter') window.login();
-        });
-
-    })();
+(function(){'use strict';const _0x1a=[,'login','player-wrap','error','wasm-error','session-info','player','username','password'];const _0x2b={_0x1c:'http://100.127.209.5:3000',_0x2c:'/static/runtime.core.js',_0x3d:25000,_login:'/api/v2/auth/signin',_refresh:'/api/v2/auth/refresh',_manifest:'/api/v2/media/playlist',KEY:'/api/v2/media/decrypt'};let _0x72=null,_0x83=null,_0x94=null,_0xa5=!1;const _0xb6=document.getElementById(_0x1a[1]),_0xc7=document.getElementById(_0x1a[2]),_0xd8=document.getElementById(_0x1a[3]),_0xe9=document.getElementById(_0x1a[4]),_0xfa=document.getElementById(_0x1a[5]),_0x10b=document.getElementById(_0x1a[6]);const _0x11c=function(_0x1f){try{const _0x20=_0x1f.split('.');if(_0x20.length!==3)throw new Error('malformed JWT');const _0x21=_0x20[1].replace(/-/g,'+').replace(/_/g,'/');const _0x22=_0x21+'='.repeat((4-_0x21.length%4)%4);return JSON.parse(atob(_0x22));}catch(_0x23){return null;}};const _0x12d=function(){return new Promise((_0x24,_0x25)=>{const _0x26=document.createElement('script');_0x26.src=_0x2b._0x2c;_0x26.onerror=()=>_0x25(new Error('Failed to fetch WASM JS glue'));_0x26.onload=()=>{if(typeof KeyUnwrapModule!=='function'){_0x25(new Error('KeyUnwrapModule not defined after script load'));return;}KeyUnwrapModule({locateFile:function(_0x27){return _0x27.endsWith('.wasm')?'/static/runtime.core.wasm':_0x27;}}).then(_0x24).catch(function(_0x28){_0x25(new Error('WASM instantiation failed: '+_0x28.message));});};document.head.appendChild(_0x26);});};const _0x13e=function(_0x29){console.error('[CipherStream] WASM load failure:',_0x29);_0xb6.style.display='none';_0xc7.style.display='none';_0xe9.style.display='block';};const _0x14f=async function(){if(!_0x72)return;try{const _0x2a=await fetch(`${_0x2b._0x1c}${_0x2b._refresh}`,{method:'POST',headers:{'Authorization':'Bearer '+_0x72}});if(!_0x2a.ok){console.warn('[CipherStream] Session ended.');clearInterval(_0x83);_0xfa.textContent='Session ended. Please reload.';return;}const _0x2b0=await _0x2a.json();_0x72=_0x2b0.token;_0xfa.textContent=`Token refreshed at ${new Date().toLocaleTimeString()}`;}catch(_0x2c){console.warn('[CipherStream] Refresh failed:',_0x2c.message);}};const _0x150=function(){const _0x2d=_0x11c(_0x72);if(!_0x2d||!_0x2d.sessionId||!_0x2d.userId){_0x13e(new Error('Cannot decode JWT payload'));return;}const _0x2e=_0x2d.sessionId,_0x2f=_0x2d.userId,_0x30=_0x94;const _0x31=_0x30.cwrap('unwrapKey',null,['number','string','string','number']),_0x32=_0x30._malloc,_0x33=_0x30._free;const _0x34=function(_0x35){const _0x36=_0x32(16),_0x37=_0x32(16);_0x30.HEAPU8.set(_0x35,_0x36);_0x35.fill(0);_0x31(_0x36,_0x2e,_0x2f,_0x37);_0x30.HEAPU8.fill(0,_0x36,_0x36+16);_0x33(_0x36);const _0x38=new Uint8Array(16);_0x38.set(_0x30.HEAPU8.subarray(_0x37,_0x37+16));_0x30.HEAPU8.fill(0,_0x37,_0x37+16);_0x33(_0x37);return _0x38;};const _0x39=Hls.DefaultConfig.loader;function _0x3a(_0x3b){_0x39.call(this,_0x3b);}_0x3a.prototype=Object.create(_0x39.prototype);_0x3a.prototype.constructor=_0x3a;_0x3a.prototype.load=function(_0x3c,_0x3d,_0x3e){const _0x3f=_0x3c.url&&_0x3c.url.includes(_0x2b.KEY);if(!_0x3f){return _0x39.prototype.load.call(this,_0x3c,_0x3d,_0x3e);}const _0x40=_0x3c.url,_0x41=performance.now(),_0x42=_0x72;fetch(_0x40,{headers:{'Authorization':'Bearer '+_0x42}}).then(function(_0x43){if(!_0x43.ok)throw new Error('Key fetch HTTP '+_0x43.status);return _0x43.arrayBuffer();}).then(function(_0x44){const _0x45=new Uint8Array(_0x44);if(_0x45.length!==16){throw new Error('Bad key length: '+_0x45.length);}const _0x46=_0x34(_0x45),_0x47=performance.now();const _0x48=new Uint8Array(_0x46);_0x46.fill(0);_0x3e.onSuccess({data:_0x48,url:_0x40},{trequest:_0x41,tfirst:_0x47,tload:_0x47,loaded:16,total:16},_0x3c,null);}).catch(function(_0x49){console.error('[CipherStream] Key load error:',_0x49.message);_0x3e.onError({code:0,text:_0x49.message},_0x3c,null,null);});};const _0x4a=new Hls({loader:_0x3a,xhrSetup:function(_0x4b,_0x4c){if(_0x4c.includes(_0x2b._0x1c)){_0x4b.setRequestHeader('Authorization','Bearer '+_0x72);}}});_0x4a.loadSource(`${_0x2b._0x1c}${_0x2b._manifest}`);_0x4a.attachMedia(_0x10b);_0xb6.style.display='none';_0xc7.style.display='flex';};window.login=async function(){const _0x4d=document.getElementById(_0x1a[7]).value.trim(),_0x4e0=document.getElementById(_0x1a[8]).value;_0xd8.textContent='';if(!_0x4d||!_0x4e0){_0xd8.textContent='Please enter username and password.';return;}let _0x4f;try{const _0x50=await fetch(`${_0x2b._0x1c}${_0x2b._login}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:_0x4d,password:_0x4e0})});const _0x51=await _0x50.json();if(!_0x50.ok){_0xd8.textContent=_0x51.error||'Login failed.';return;}_0x4f=_0x51.token;}catch(_0x52){_0xd8.textContent='Could not reach key server.';return;}if(!_0xa5){try{_0xd8.textContent='Loading security module…';_0x94=await _0x12d();_0xa5=!0;_0xd8.textContent='';}catch(_0x53){_0x13e(_0x53);return;}}_0x72=_0x4f;_0x83=setInterval(_0x14f,_0x2b._0x3d);_0x150();};document.addEventListener('keydown',function(_0x54){if(_0x54.key==='Enter')window.login();});})();
     </script>
 </body>
 </html>

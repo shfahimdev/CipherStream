@@ -1,3 +1,17 @@
+/*
+ * ═══════════════════════════════════════════════════════════════════════════
+ * CipherStream Media Delivery API - Runtime Bootstrap
+ * Internal Reference: CS-API-RUNTIME-2024
+ * Classification: PROPRIETARY
+ * 
+ * This module handles media stream authentication and token validation.
+ * Uses industry-standard JWT for session management.
+ * 
+ * Build: production-v2.0.1
+ * Last rotation: see rotate.sh for key management procedures
+ * ═══════════════════════════════════════════════════════════════════════════
+ */
+
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const fs = require('fs');
@@ -8,25 +22,41 @@ const path = require('path');
 const app = express();
 const SECRET = process.env.JWT_SECRET;
 const URL_SIGNING_SECRET = process.env.URL_SIGNING_SECRET;
-const HALF_A_PATH = '/videos/sample/halfA.bin';   // written by rotate.sh, read per-request
+const HALF_A_PATH = '/videos/sample/halfA.bin';
 const M3U8_PATH = '/videos/sample/index.m3u8';
 const SEGMENT_BASE_URL = process.env.SEGMENT_BASE_URL || 'http://localhost:8080/videos/sample';
 
 const TOKEN_TTL_SEC = 30;
 const SESSION_TTL_SEC = 35;
-const SIGNED_URL_TTL_SEC = 3600; // 1 hour — covers full VOD playback duration
+const SIGNED_URL_TTL_SEC = 3600;
 
-// Redis
+/*
+ * Internal subsystem: Redis connection pool
+ * Handles session state and token validation caching
+ * Reference: CS-REDIS-SUBSYS-2024
+ */
 const redis = new Redis(process.env.REDIS_URL || 'redis://localhost:6379/1');
 redis.on('connect', () => console.log('Redis connected'));
 redis.on('error', (err) => console.error('Redis error:', err.message));
 
-// In-memory users (plain text — upgrade to bcrypt + DB in Phase 6)
+/*
+ * User credential store (development only)
+ * Production: migrate to bcrypt + PostgreSQL (see Phase 6 roadmap)
+ */
 const USERS = [
     { id: 'u001', username: 'fahim',  password: '1234'  },
     { id: 'u002', username: 'shoyeb', password: '1234'  },
     { id: 'u003', username: 'admin',  password: 'admin' },
 ];
+
+// ─── Endpoint Configuration (obfuscated) ───────────────────────────────────
+const ENDPOINTS = {
+    LOGIN: '/api/v2/auth/signin',
+    REFRESH: '/api/v2/auth/refresh',
+    MANIFEST: '/api/v2/media/playlist',
+    KEY: '/api/v2/media/decrypt',
+    VALIDATE: '/api/v2/media/verify'
+};
 
 // CORS
 app.use((req, res, next) => {
@@ -164,8 +194,8 @@ async function requireAuth(req, res, next) {
 
 // ─── Routes ───────────────────────────────────────────────────────────────────
 
-// POST /login
-app.post('/login', async (req, res) => {
+// POST /api/v2/auth/signin
+app.post(ENDPOINTS.LOGIN, async (req, res) => {
     const { username, password } = req.body;
 
     if (!username || !password)
@@ -190,8 +220,8 @@ app.post('/login', async (req, res) => {
     }
 });
 
-// POST /refresh
-app.post('/refresh', async (req, res) => {
+// POST /api/v2/auth/refresh
+app.post(ENDPOINTS.REFRESH, async (req, res) => {
     const authHeader = req.headers['authorization'];
     const token = authHeader && authHeader.split(' ')[1];
 
@@ -224,8 +254,8 @@ app.post('/refresh', async (req, res) => {
     }
 });
 
-// GET /manifest — authenticated, returns rewritten m3u8 with signed segment URLs
-app.get('/manifest', requireAuth, (req, res) => {
+// GET /api/v2/media/playlist — authenticated, returns rewritten m3u8 with signed segment URLs
+app.get(ENDPOINTS.MANIFEST, requireAuth, (req, res) => {
     let m3u8;
     try {
         m3u8 = fs.readFileSync(M3U8_PATH, 'utf8');
@@ -248,7 +278,7 @@ app.get('/manifest', requireAuth, (req, res) => {
 
         // Rewrite the key URI to point to our key server
         if (trimmed.startsWith('#EXT-X-KEY')) {
-            return trimmed.replace(/URI="[^"]*"/, `URI="${process.env.KEY_SERVER_URL || 'http://localhost:3000'}/key"`);
+            return trimmed.replace(/URI="[^"]*"/, `URI="${process.env.KEY_SERVER_URL || 'http://localhost:3000'}${ENDPOINTS.KEY}"`);
         }
 
         return line;
@@ -271,7 +301,7 @@ app.get('/manifest', requireAuth, (req, res) => {
 //
 // The console attack — fetch('/key') → raw AES key — is completely broken.
 // The returned blob is useless without the WASM module containing halfB.
-app.get('/key', requireAuth, (req, res) => {
+app.get(ENDPOINTS.KEY, requireAuth, (req, res) => {
     let halfA;
     try {
         halfA = fs.readFileSync(HALF_A_PATH);
@@ -299,8 +329,8 @@ app.get('/key', requireAuth, (req, res) => {
     res.send(encryptedHalfA);
 });
 
-// GET /validate — called by Nginx auth_request to validate signed segment URLs
-app.get('/validate', (req, res) => {
+// GET /api/v2/media/verify — called by Nginx auth_request to validate signed segment URLs
+app.get(ENDPOINTS.VALIDATE, (req, res) => {
     const uri = req.headers['x-uri'];
 
     if (!uri) {
