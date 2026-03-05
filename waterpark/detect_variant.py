@@ -36,8 +36,9 @@ except ImportError:
 
 # ── Parameters — must match generate_test_variants.sh exactly ─────────────────
 
-SINE_PERIOD    = 8      # pixels — matches DCT block size
-FRAMES_TO_SAMPLE = 9   # frames spread across the video; more = more confident
+SINE_PERIOD      = 8       # pixels at original 1080p resolution
+ORIGINAL_WIDTH   = 1280    # reference width the watermark was generated at
+FRAMES_TO_SAMPLE = 9       # frames spread across the video; more = more confident
 
 
 # ── Frame extraction ───────────────────────────────────────────────────────────
@@ -76,12 +77,17 @@ def extract_frame(video_path, timestamp, output_path):
 def build_pattern(width, height):
     """
     Build the reference sine wave pattern for a given frame size.
-    This is the signal that was added (A) or subtracted (B) from each frame.
+
+    The sine wave period is scaled proportionally to the frame width so that
+    detection works correctly on downscaled copies (e.g. 720p, 480p).
+    The watermark was generated at ORIGINAL_WIDTH with period SINE_PERIOD —
+    at any other width, the effective period is SINE_PERIOD * (width / ORIGINAL_WIDTH).
     """
+    scaled_period = SINE_PERIOD * (width / ORIGINAL_WIDTH)
     x = np.arange(width,  dtype=np.float64)
     y = np.arange(height, dtype=np.float64)
     X, Y = np.meshgrid(x, y)
-    pattern = np.sin(X * math.pi / SINE_PERIOD) * np.sin(Y * math.pi / SINE_PERIOD)
+    pattern = np.sin(X * math.pi / scaled_period) * np.sin(Y * math.pi / scaled_period)
     return pattern
 
 
@@ -120,6 +126,7 @@ def detect(video_path):
     timestamps = [margin + step * (i + 1) for i in range(FRAMES_TO_SAMPLE)]
 
     correlations = []
+    frame_size   = None
 
     with tempfile.TemporaryDirectory() as tmpdir:
         for i, ts in enumerate(timestamps):
@@ -133,6 +140,9 @@ def detect(video_path):
             corr, w, h = correlate_frame(frame_path)
             correlations.append(corr)
 
+            if frame_size is None:
+                frame_size = (w, h)
+
             sign = '+' if corr > 0 else '-'
             print(f"  frame {i+1:2d}  t={ts:6.2f}s  correlation={corr:+.2e}  → {sign}")
 
@@ -143,8 +153,13 @@ def detect(video_path):
     avg = sum(correlations) / len(correlations)
     variant = 'A' if avg > 0 else 'B'
 
+    w, h = frame_size if frame_size else (0, 0)
+    scaled_period = SINE_PERIOD * (w / ORIGINAL_WIDTH) if w else SINE_PERIOD
+
     print()
     print(f"  frames sampled : {len(correlations)}")
+    print(f"  frame size     : {w}×{h}")
+    print(f"  scaled period  : {scaled_period:.2f}px (original: {SINE_PERIOD}px at {ORIGINAL_WIDTH}px wide)")
     print(f"  avg correlation: {avg:+.2e}")
     print(f"  A votes        : {sum(1 for c in correlations if c > 0)}")
     print(f"  B votes        : {sum(1 for c in correlations if c < 0)}")
