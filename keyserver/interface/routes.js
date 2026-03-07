@@ -84,7 +84,7 @@ router.post('/tip', async (req, res) => {
 
     try {
         const sessionId = await session.createSession(user.id, user.username, userAgent);
-        const token     = session.issueToken(user.id, user.username, sessionId);
+        const token     = session.issueToken(user.id, user.username, sessionId, user.vendor_id);
         console.log(`[tip] LOGIN OK | userId: ${user.id} | username: ${user.username} | sessionId: ${sessionId}`);
         // sessionId and userId returned alongside token so client can bind WASM unwrap
         res.json({ token, sessionId, userId: user.id });
@@ -115,7 +115,8 @@ router.get('/drink', requireAuth, async (req, res) => {
     const drinkToken = cryptoSvc.deriveDrinkToken(sessionId);
 
     try {
-        let m3u8 = await manifest.buildManifest(userId);
+        // Pass session object to buildManifest for watermark routing
+        let m3u8 = await manifest.buildManifest({ userId, vendorId: req.user.vendorId || 'Ciphershala' });
 
         // Inject hidden value as a session data tag before the first segment
         const injectedTag = `#EXT-X-SESSION-DATA:DATA-ID="com.cs.t",VALUE="${drinkToken}"`;
@@ -225,7 +226,7 @@ router.post('/bill', async (req, res) => {
         const newSessionId = await session.refreshSession(
             payload.sessionId, payload.userId, payload.username, userAgent
         );
-        const newToken = session.issueToken(payload.userId, payload.username, newSessionId);
+        const newToken = session.issueToken(payload.userId, payload.username, newSessionId, payload.vendorId);
         console.log(`[bill] REFRESH OK | userId: ${payload.userId} | new sessionId: ${newSessionId}`);
         res.json({ token: newToken, sessionId: newSessionId });
     } catch (err) {

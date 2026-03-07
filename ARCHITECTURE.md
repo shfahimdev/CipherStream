@@ -365,25 +365,52 @@ All keys under `cipherstr:` prefix, stored in Redis DB index 1.
 
 ---
 
-## 11. Watermark — Current State
+## 11. Watermark — Completed State (Phase 4)
 
 **Signal:** Sine wave spatial pattern applied via FFmpeg `geq` filter. Magnitude ±3 luma (perceptually invisible at 1080p source).
 
 - Variant A: `geq=lum='lum(X,Y)+3*sin(X*3.14159/8)*sin(Y*3.14159/8)'`
 - Variant B: `geq=lum='lum(X,Y)-3*sin(X*3.14159/8)*sin(Y*3.14159/8)'`
 
-**Verified to survive:** H.264 full CRF range, H.265, VP9, resolution downscaling to 480p, OBS screen recording at CRF 23.
+**Verified to survive:** H.264 full CRF range, H.265, VP9, resolution downscaling to 480p, OBS screen recording at CRF 23. Phase-aware detection survives crop attacks up to 20%.
 
-**Detection:** `waterpark/detect_variant.py` — scale-aware, takes `ORIGINAL_WIDTH` as a parameter to correct for downscaling.
+**Detection:** `waterpark/detect_variant.py` — scale-aware, takes `ORIGINAL_WIDTH` as a parameter to correct for downscaling. Two-pass approach locks phase on the strongest frame, then scores all frames coherently.
 
 **Architectural decision:** No visible overlay. A visible overlay gives a pirate a reason to crop, which shifts the sine wave phase and breaks detection. Without it, pirates redistribute the full frame; detection works perfectly.
 
-**What remains to wire up (Phase 4):**
-- `generate_variants.sh` — produce A/B `.ts` segment variants (must handle AES-encrypted source segments).
-- `watermark.js` — replace stub with deterministic HMAC-SHA256 A/B assignment seeded from `userId + URL_SIGNING_SECRET`, stored permanently in Redis.
-- `identify.py` — full identification script wrapping `detect_variant.py` across all segments, querying Redis assignments, outputting matched username/userId.
-- Demo account `u004 / rafi`.
-- End-to-end test: watch as pirate account → screen record → run `identify.py` → correct output.
+### Database Schema
+
+```sql
+CREATE TABLE watermark_sequences (
+    vendor_id   VARCHAR NOT NULL,
+    user_id     VARCHAR NOT NULL,
+    sequence    TEXT NOT NULL UNIQUE,
+    created_at  TIMESTAMPTZ DEFAULT NOW(),
+    PRIMARY KEY (vendor_id, user_id)
+);
+```
+
+- **Sequence format:** String of 3600 characters, each `A` or `B`. e.g. `ABBABABBA...`
+- **Sequence length:** 3600 hardcoded — covers 10 hours at 10s segments.
+- **Uniqueness:** Globally unique across the entire table — no two users anywhere share a sequence.
+- **Generation:** Random, not HMAC-deterministic. Checked against all existing sequences before insert.
+
+### Implementation
+
+| Component | File | Status |
+|-----------|------|--------|
+| Variant generation | `generate_variants.sh` | ✅ Standalone script, produces `videos/sample/variants/A/` and `videos/sample/variants/B/` |
+| Watermark resolver | `keyserver/services/watermark.js` | ✅ Full implementation, queries Postgres for sequence |
+| DB pool | `keyserver/services/db.js` | ✅ Single `pg` pool instance |
+| Token field | `keyserver/services/session.js` | ✅ `v` field added to cs2. envelope |
+| User records | `keyserver/services/users.js` | ✅ All users have `vendor_id: 'Ciphershala'` (demo) |
+| Manifest call site | `keyserver/services/manifest.js` | ✅ Updated to pass `(vendorId, userId, segmentName)` |
+| Routes | `keyserver/interface/routes.js` | ✅ `/tip`, `/drink`, `/bill` updated with vendor_id |
+| Identification CLI | `waterpark/identify.py` | ✅ Detects sequence, matches against DB, outputs user info |
+
+> **DEMO:** The demo uses an in-memory user store (`users.js`) with plain text passwords. `identify.py` looks up usernames from this same store. In production (Phase 6+), both would query a real PostgreSQL user table with bcrypt password hashes.
+
+> **DEMO:** All demo accounts are under vendor `Ciphershala`. In production, `vendor_id` flows from the signed iframe URL at session creation and is packed into the cs2. token by the platform layer.
 
 ---
 
@@ -393,8 +420,9 @@ All validated at startup in `keyserver/config.js`. Process exits immediately on 
 
 | Variable | Required | Purpose |
 |----------|----------|---------|
-| `JWT_SECRET` | ✅ | cs2. token encryption key |
+| `TOKEN_SECRET` | ✅ | cs2. token encryption key (AES-256-GCM) |
 | `URL_SIGNING_SECRET` | ✅ | Segment URL HMAC key; drink token derivation |
+| `DATABASE_URL` | ✅ | PostgreSQL connection string for watermark sequences |
 | `REDIS_URL` | ✅ | Redis connection string (DB index 1) |
 | `SEGMENT_BASE_URL` | ✅ | Base URL prepended to rewritten segment URLs in manifest |
 | `KEY_SERVER_URL` | ✅ | Key server URL rewritten into `#EXT-X-KEY` URI in manifest |

@@ -8,6 +8,7 @@ services:
     environment:
       - TOKEN_SECRET=3e6b0716aebbd04b97818d6701768f938c38fb45ee0a98e5f97f1fa8f1ea7cdb
       - URL_SIGNING_SECRET=c4a0376b3f6bdf403306ef850a6955efe97408aa5642c3b65aae86fbc19de168
+      - DATABASE_URL=postgres://cipherstream:cipherstream_pass@host.docker.internal:5432/cipherstream
       - REDIS_URL=redis://host.docker.internal:6379/1
       - KEY_SERVER_URL=http://100.127.209.5:3000
       - SEGMENT_BASE_URL=http://100.127.209.5:8080/menu/sample

@@ -9,6 +9,7 @@
 const REQUIRED = [
     'TOKEN_SECRET',
     'URL_SIGNING_SECRET',
+    'DATABASE_URL',
 ];
 
 const missing = REQUIRED.filter(k => !process.env[k]);
@@ -23,6 +24,7 @@ module.exports = {
     TOKEN_SECRET:        process.env.TOKEN_SECRET,
 
     URL_SIGNING_SECRET:  process.env.URL_SIGNING_SECRET,
+    DATABASE_URL:        process.env.DATABASE_URL,
     REDIS_URL:           process.env.REDIS_URL           || 'redis://localhost:6379/1',
     KEY_SERVER_URL:      process.env.KEY_SERVER_URL      || 'http://localhost:3000',
     SEGMENT_BASE_URL:    process.env.SEGMENT_BASE_URL    || 'http://localhost:8080/videos/sample',

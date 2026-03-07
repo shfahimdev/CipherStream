@@ -29,6 +29,7 @@ const nonceKey       = (n)         => `cipherstr:nonce:${n}`;
 //     u  → userId
 //     s  → sessionId
 //     x  → expiry (unix timestamp)
+//     v  → vendorId (Phase 4)
 //   Garbage fields (5–6, plausible values, random per issuance):
 //     r, k, f, p, q, j
 //
@@ -41,15 +42,17 @@ const nonceKey       = (n)         => `cipherstr:nonce:${n}`;
  * @param {string} userId
  * @param {string} username
  * @param {string} sessionId
+ * @param {string} [vendorId]  Phase 4 — optional for demo, required in production
  * @returns {string} cs2. token
  */
-function issueToken(userId, username, sessionId) {
+function issueToken(userId, username, sessionId, vendorId) {
     const now = Math.floor(Date.now() / 1000);
 
     const envelope = {
         u: userId,
         n: username,
         s: sessionId,
+        v: vendorId || '',  // Phase 4: vendor_id in token
         x: now + config.TOKEN_TTL_SEC,
 
         // Garbage fields — plausible, randomly generated, same shape every time
@@ -72,7 +75,7 @@ function issueToken(userId, username, sessionId) {
  *
  * @param {string} token
  * @param {number} clockTolerance  seconds of extra tolerance (for /bill refresh)
- * @returns {{ userId, username, sessionId }}
+ * @returns {{ userId, username, sessionId, vendorId }}
  */
 function verifyToken(token, clockTolerance = 0) {
     if (!token || !token.startsWith('cs2.')) {
@@ -102,6 +105,7 @@ function verifyToken(token, clockTolerance = 0) {
         userId:    envelope.u,
         username:  envelope.n || '',
         sessionId: envelope.s,
+        vendorId:  envelope.v || '',  // Phase 4
         // Expose full envelope for poison detection
         _envelope: envelope,
     };

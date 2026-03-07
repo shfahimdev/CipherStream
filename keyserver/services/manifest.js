@@ -15,10 +15,10 @@ const watermark = require('./watermark');
  *
  * Returns the rewritten manifest string.
  *
- * @param {string} userId
+ * @param {{ userId: string, vendorId: string }} session  The validated session object
  * @returns {Promise<string>}
  */
-async function buildManifest(userId) {
+async function buildManifest(session) {
     let m3u8;
     try {
         m3u8 = fs.readFileSync(config.M3U8_PATH, 'utf8');
@@ -34,15 +34,16 @@ async function buildManifest(userId) {
 
         // Segment lines: seg000.ts, seg001.ts, etc.
         if (trimmed.match(/^seg\d+\.ts$/)) {
-            // Phase 4: resolve watermark variant (stub returns null → use original name)
-            const variant      = await watermark.resolveVariant(userId, trimmed);
+            // Phase 4: resolve watermark variant
+            // manifest.js receives vendorId from the validated session context
+            const variant      = await watermark.resolveVariant(session.vendorId, session.userId, trimmed);
             const segmentName  = variant
                 ? `${path.basename(trimmed, '.ts')}_${variant}.ts`
                 : trimmed;
 
-            const { exp, sig } = crypto.signSegmentUrl(userId, segmentName);
+            const { exp, sig } = crypto.signSegmentUrl(session.userId, segmentName);
             rewritten.push(
-                `${config.SEGMENT_BASE_URL}/${segmentName}?uid=${userId}&exp=${exp}&sig=${sig}`
+                `${config.SEGMENT_BASE_URL}/${segmentName}?uid=${session.userId}&exp=${exp}&sig=${sig}`
             );
             continue;
         }
