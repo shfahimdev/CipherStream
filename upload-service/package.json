@@ -1,0 +1,17 @@
+{
+  "name": "upload-service",
+  "version": "1.0.0",
+  "description": "CipherStream upload pipeline — watermark, segment, encrypt",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "dependencies": {
+    "busboy": "^1.6.0",
+    "express": "^4.19.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

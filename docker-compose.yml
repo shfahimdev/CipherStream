@@ -25,7 +25,50 @@ services:
     volumes:
       - ./nginx/conf:/etc/nginx/conf.d
       - ./nginx/index.html:/usr/share/nginx/html/index.html
+      # Upload page served at /upload.html
+      - ./nginx/upload.html:/usr/share/nginx/html/upload.html
       - ./nginx/static:/usr/share/nginx/static
       - ./videos:/usr/share/nginx/videos
     depends_on:
       - keyserver
+      - upload-service
+
+  upload-service:
+    build: ./upload-service
+    # Port 4000 is not exposed to the host — all traffic proxied through Nginx.
+    # Expose only for local debugging: `ports: ["4000:4000"]`
+    volumes:
+      # Shared videos volume — same mount as keyserver and nginx.
+      # upload-service writes new vendor/course/video trees here.
+      # masterkey.bin and halfA.bin are read-only from upload-service's POV
+      # (the service only reads MASTER_KEY_PATH for the enc.keyinfo, never writes it).
+      - ./videos:/videos
+    environment:
+      - VIDEOS_PATH=/videos
+      - MASTER_KEY_PATH=/videos/sample/enc.key
+      - PORT=4000
+    depends_on:
+      - keyserver
+
+# ─── Named volume declaration ─────────────────────────────────────────────────
+#
+# The videos bind-mount (./videos) is declared inline above on each service.
+# No top-level named volume is needed — the host directory is the source of truth.
+#
+# TODO: PostgreSQL migration
+#   When adding a `jobs` table and `users` table, add a postgres service here:
+#
+#   postgres:
+#     image: postgres:16-alpine
+#     environment:
+#       - POSTGRES_DB=cipherstream
+#       - POSTGRES_USER=cs
+#       - POSTGRES_PASSWORD=changeme
+#     volumes:
+#       - pgdata:/var/lib/postgresql/data
+#
+#   volumes:
+#     pgdata:
+#
+#   Then update upload-service to use DATABASE_URL=postgres://cs:changeme@postgres/cipherstream
+#   and keyserver/services/users.js to use the same DB instance.

@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CipherStream — Upload</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+
+        body {
+            background: #111;
+            color: #eee;
+            font-family: sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            gap: 20px;
+        }
+
+        h2 {
+            font-size: 1.2rem;
+            color: #aaa;
+            text-align: center;
+            margin-bottom: 4px;
+        }
+
+        /* ── Upload form ── */
+        #upload-form {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            width: 360px;
+        }
+
+        #upload-form label {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            font-size: 0.85rem;
+            color: #aaa;
+        }
+
+        #upload-form input[type="text"],
+        #upload-form input[type="file"] {
+            padding: 10px 14px;
+            border-radius: 6px;
+            border: 1px solid #333;
+            background: #1e1e1e;
+            color: #eee;
+            font-size: 1rem;
+        }
+
+        #upload-form input[type="text"]:focus,
+        #upload-form input[type="file"]:focus {
+            outline: none;
+            border-color: #555;
+        }
+
+        #upload-form input[type="file"] {
+            cursor: pointer;
+            padding: 8px 14px;
+        }
+
+        #upload-form button {
+            padding: 10px;
+            border-radius: 6px;
+            border: none;
+            background: #e50914;
+            color: white;
+            font-size: 1rem;
+            cursor: pointer;
+            margin-top: 4px;
+            transition: background 0.15s;
+        }
+
+        #upload-form button:hover  { background: #c40812; }
+        #upload-form button:disabled {
+            background: #555;
+            cursor: not-allowed;
+        }
+
+        #form-error {
+            color: #e50914;
+            font-size: 0.9rem;
+            text-align: center;
+            min-height: 1.2em;
+        }
+
+        /* ── Progress panel ── */
+        #progress-panel {
+            display: none;
+            flex-direction: column;
+            align-items: center;
+            gap: 16px;
+            width: 360px;
+        }
+
+        #stage-label {
+            font-size: 1rem;
+            color: #aaa;
+            text-align: center;
+            min-height: 1.5em;
+        }
+
+        #progress-bar-wrap {
+            width: 100%;
+            height: 10px;
+            background: #2a2a2a;
+            border-radius: 5px;
+            overflow: hidden;
+        }
+
+        #progress-bar {
+            height: 100%;
+            width: 0%;
+            background: #e50914;
+            border-radius: 5px;
+            transition: width 0.3s ease;
+        }
+
+        #progress-pct {
+            font-size: 0.9rem;
+            color: #777;
+        }
+
+        #status-done  { color: #4caf50; font-size: 1rem; text-align: center; display: none; }
+        #status-error { color: #e50914; font-size: 0.9rem; text-align: center; display: none; }
+    </style>
+</head>
+<body>
+
+    <!-- ── Upload form ── -->
+    <div id="upload-form-wrap">
+        <div id="upload-form">
+            <h2>CipherStream — Upload</h2>
+
+            <label>
+                Vendor Name
+                <input id="vendor" type="text" placeholder="e.g. bondi_pathshala" autocomplete="off" />
+            </label>
+
+            <label>
+                Course Name
+                <input id="course" type="text" placeholder="e.g. Course-101" autocomplete="off" />
+            </label>
+
+            <label>
+                Video Name
+                <input id="video" type="text" placeholder="e.g. video-101" autocomplete="off" />
+            </label>
+
+            <label>
+                Video File
+                <input id="file" type="file" accept="video/*" />
+            </label>
+
+            <div id="form-error"></div>
+
+            <button id="upload-btn" onclick="startUpload()">Upload</button>
+        </div>
+    </div>
+
+    <!-- ── Progress panel (shown after upload starts) ── -->
+    <div id="progress-panel">
+        <h2>CipherStream — Processing</h2>
+
+        <div id="stage-label">Preparing...</div>
+
+        <div id="progress-bar-wrap">
+            <div id="progress-bar"></div>
+        </div>
+
+        <div id="progress-pct">0%</div>
+
+        <div id="status-done">Upload complete ✓</div>
+        <div id="status-error"></div>
+    </div>
+
+    <script>
+        // ── Stage display labels ─────────────────────────────────────────────
+        const STAGE_LABELS = {
+            queued:         'Queued...',
+            watermarking_a: 'Watermarking variant A...',
+            watermarking_b: 'Watermarking variant B...',
+            segmenting_a:   'Encrypting & segmenting variant A...',
+            segmenting_b:   'Encrypting & segmenting variant B...',
+            done:           'Done',
+            error:          'Error',
+        };
+
+        // ── Upload flow ──────────────────────────────────────────────────────
+        async function startUpload() {
+            const vendor = document.getElementById('vendor').value.trim();
+            const course = document.getElementById('course').value.trim();
+            const video  = document.getElementById('video').value.trim();
+            const file   = document.getElementById('file').files[0];
+
+            const errorEl = document.getElementById('form-error');
+            errorEl.textContent = '';
+
+            // Basic validation
+            if (!vendor || !course || !video) {
+                errorEl.textContent = 'Please fill in all text fields.';
+                return;
+            }
+            if (!file) {
+                errorEl.textContent = 'Please select a video file.';
+                return;
+            }
+
+            // Disable button + build FormData
+            document.getElementById('upload-btn').disabled = true;
+
+            const form = new FormData();
+            form.append('vendor', vendor);
+            form.append('course', course);
+            form.append('video',  video);
+            form.append('file',   file, file.name);
+
+            let jobId;
+            try {
+                const resp = await fetch('/upload', { method: 'POST', body: form });
+                if (!resp.ok) {
+                    const err = await resp.json().catch(() => ({ error: resp.statusText }));
+                    throw new Error(err.error || resp.statusText);
+                }
+                ({ jobId } = await resp.json());
+            } catch (err) {
+                errorEl.textContent = `Upload failed: ${err.message}`;
+                document.getElementById('upload-btn').disabled = false;
+                return;
+            }
+
+            // Switch to progress view
+            document.getElementById('upload-form-wrap').style.display = 'none';
+            const panel = document.getElementById('progress-panel');
+            panel.style.display = 'flex';
+
+            // Open SSE stream
+            openProgressStream(jobId);
+        }
+
+        // ── SSE progress stream ──────────────────────────────────────────────
+        function openProgressStream(jobId) {
+            const es = new EventSource(`/upload/progress/${jobId}`);
+
+            es.onmessage = (evt) => {
+                let data;
+                try { data = JSON.parse(evt.data); } catch { return; }
+
+                const { stage, percent, message } = data;
+
+                // Update stage label
+                const label = STAGE_LABELS[stage] || stage;
+                document.getElementById('stage-label').textContent = label;
+
+                // Update progress bar
+                if (typeof percent === 'number') {
+                    document.getElementById('progress-bar').style.width = `${percent}%`;
+                    document.getElementById('progress-pct').textContent = `${percent}%`;
+                }
+
+                if (stage === 'done') {
+                    document.getElementById('progress-bar').style.width = '100%';
+                    document.getElementById('progress-pct').textContent = '100%';
+                    document.getElementById('status-done').style.display = 'block';
+                    document.getElementById('stage-label').style.display = 'none';
+                    es.close();
+                }
+
+                if (stage === 'error') {
+                    const errEl = document.getElementById('status-error');
+                    errEl.textContent = message || 'An error occurred during processing.';
+                    errEl.style.display = 'block';
+                    document.getElementById('stage-label').style.display = 'none';
+                    es.close();
+                }
+            };
+
+            es.onerror = () => {
+                const errEl = document.getElementById('status-error');
+                if (errEl.style.display === 'none' || !errEl.textContent) {
+                    errEl.textContent = 'Connection lost. The upload may still be processing.';
+                    errEl.style.display = 'block';
+                }
+                es.close();
+            };
+        }
+    </script>
+
+</body>
+</html>
